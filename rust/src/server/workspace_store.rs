@@ -1277,6 +1277,167 @@ pub(crate) fn reconcile_metadata(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Explicit, user-invoked repair for a stale primary checkout binding.
+///
+/// A legitimate re-clone and an unvetted replacement are indistinguishable on
+/// disk, so no automatic code path may advance a binding (`reconcile` stays
+/// fail-closed). This verb is the sanctioned declaration: it only advances the
+/// primary binding's `checkout_generation` when the checkout identity keys
+/// (`repository_key`, `checkout_key`, `git_dir`) still match the stored ones,
+/// preserving `workspace_id` and every other stored field byte-for-byte.
+/// Identity checks are consistency guards against pointing the verb at the
+/// wrong store, not authorization: authorization is the user's own invocation.
+pub(crate) fn rebind_primary(path: &Path, root: &str) -> Result<serde_json::Value, String> {
+    let root = validate_root(root)?;
+    let current = binding_for_root(&root)
+        .ok_or_else(|| "Path is not a valid Git checkout".to_string())?;
+    let outcome;
+    #[cfg(unix)]
+    {
+        let anchor = StoreAnchor::open(path)?;
+        let lock = anchor.open_lock()?;
+        FileExt::lock_exclusive(&lock).map_err(|e| e.to_string())?;
+        let value = read_unlocked(&anchor)?;
+        let metadata = read_metadata_unlocked(&anchor, &value)?;
+        let result = rebind_primary_locked(&value, metadata.as_ref(), &current)?;
+        match result {
+            RebindOutcome::AlreadyBound { payload } => outcome = payload,
+            RebindOutcome::Rebound {
+                metadata,
+                previous_generation,
+            } => {
+                atomic_save_metadata(&anchor, &metadata)?;
+                outcome = serde_json::json!({
+                    "workspace_id": value.id,
+                    "primary": value.primary,
+                    "status": "rebound",
+                    "previous_generation": previous_generation,
+                    "generation": metadata
+                        .checkout_bindings
+                        .get(&value.primary)
+                        .and_then(|binding| binding.checkout_generation.clone()),
+                });
+            }
+        }
+        let _ = FileExt::unlock(&lock);
+    }
+    #[cfg(not(unix))]
+    {
+        let lock = private_options()
+            .create(true)
+            .open(path.with_extension("lock"))
+            .map_err(|e| e.to_string())?;
+        FileExt::lock_exclusive(&lock).map_err(|e| e.to_string())?;
+        let value = read_unlocked(path)?;
+        let metadata = read_metadata_unlocked(path, &value)?;
+        let result = rebind_primary_locked(&value, metadata.as_ref(), &current)?;
+        match result {
+            RebindOutcome::AlreadyBound { payload } => outcome = payload,
+            RebindOutcome::Rebound {
+                metadata,
+                previous_generation,
+            } => {
+                atomic_save_metadata(path, &metadata)?;
+                outcome = serde_json::json!({
+                    "workspace_id": value.id,
+                    "primary": value.primary,
+                    "status": "rebound",
+                    "previous_generation": previous_generation,
+                    "generation": metadata
+                        .checkout_bindings
+                        .get(&value.primary)
+                        .and_then(|binding| binding.checkout_generation.clone()),
+                });
+            }
+        }
+        let _ = FileExt::unlock(&lock);
+    }
+    Ok(outcome)
+}
+
+/// Result of the identity-guarded rebind check: either the store is already
+/// bound to the on-disk checkout generation (no write), or the caller may
+/// atomically persist the returned updated metadata.
+enum RebindOutcome {
+    AlreadyBound {
+        payload: serde_json::Value,
+    },
+    Rebound {
+        metadata: StoredWorkspaceMetadata,
+        previous_generation: Option<String>,
+    },
+}
+
+/// Shared identity-guard + generation-advance logic. The caller owns the store
+/// lock and the atomic metadata write.
+fn rebind_primary_locked(
+    value: &StoredWorkspace,
+    metadata: Option<&StoredWorkspaceMetadata>,
+    current: &StoredCheckoutBinding,
+) -> Result<RebindOutcome, String> {
+    let mut metadata = match metadata {
+        Some(metadata) => metadata.clone(),
+        None => {
+            return Err(
+                "Workspace store has no checkout binding metadata for its current revision"
+                    .to_string(),
+            )
+        }
+    };
+    let stored = match metadata.checkout_bindings.get(&value.primary) {
+        Some(stored) => stored.clone(),
+        None => {
+            return Err(
+                "Workspace store has no primary checkout binding; run \"harr workspace sync\" to rebuild it"
+                    .to_string(),
+            )
+        }
+    };
+    let fallback = format!(
+        "Workspace checkout identity changed; authority is not inherited automatically. \
+If this replacement is intended, run \"harr workspace remove {}\" and \
+\"harr workspace sync {}\" to start a new Workspace instead.",
+        value.primary, value.primary
+    );
+    if stored.git_dir != current.git_dir {
+        return Err(format!(
+            "Workspace git dir mismatch: store {}, checkout {}. {fallback}",
+            stored.git_dir, current.git_dir
+        ));
+    }
+    if stored.repository_key != current.repository_key {
+        return Err(format!("Workspace repository key mismatch. {fallback}"));
+    }
+    if stored.checkout_key != current.checkout_key {
+        return Err(format!("Workspace checkout key mismatch. {fallback}"));
+    }
+    if stored.checkout_generation == current.checkout_generation {
+        return Ok(RebindOutcome::AlreadyBound {
+            payload: serde_json::json!({
+                "workspace_id": value.id,
+                "primary": value.primary,
+                "status": "already-bound",
+            }),
+        });
+    }
+    let previous_generation = stored.checkout_generation.clone();
+    metadata.checkout_bindings.insert(
+        value.primary.clone(),
+        StoredCheckoutBinding {
+            repository_key: stored.repository_key,
+            checkout_key: stored.checkout_key,
+            checkout_generation: current.checkout_generation.clone(),
+            git_common_dir: stored.git_common_dir,
+            git_dir: stored.git_dir,
+        },
+    );
+    validate_metadata(value, metadata.clone())?;
+    Ok(RebindOutcome::Rebound {
+        metadata,
+        previous_generation,
+    })
+}
+
 pub(crate) fn mutate(
     path: &Path,
     expected: u64,
