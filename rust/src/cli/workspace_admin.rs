@@ -312,7 +312,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     }
     let Some(operation) = args.first().map(String::as_str) else {
         eprintln!(
-            "Usage: lean-ctx workspace-admin <validate-root <absolute-root>|create|show|reconcile|add|remove> [absolute-store-path] [root] [expected-revision]"
+            "Usage: lean-ctx workspace-admin <validate-root <absolute-root>|create|show|reconcile|rebind|add|remove> [absolute-store-path] [root] [expected-revision]"
         );
         return 2;
     };
@@ -338,13 +338,22 @@ pub(crate) fn run(args: &[String]) -> i32 {
     };
     let path = Path::new(store);
     let result = match operation {
-        "show" if args.len() == 2 => crate::server::workspace_store::admin_view(path),
+        "show" if args.len() == 2 => crate::server::workspace_store::admin_view(path)
+            .and_then(|view| serde_json::to_value(view).map_err(|e| e.to_string())),
         "create" if args.len() == 3 => {
             crate::server::workspace_store::initialized_store(path, &args[2])
                 .and_then(|()| crate::server::workspace_store::admin_view(path))
+                .and_then(|view| serde_json::to_value(view).map_err(|e| e.to_string()))
         }
         "reconcile" if args.len() == 2 => crate::server::workspace_store::reconcile_metadata(path)
-            .and_then(|()| crate::server::workspace_store::admin_view(path)),
+            .and_then(|()| crate::server::workspace_store::admin_view(path))
+            .and_then(|view| serde_json::to_value(view).map_err(|e| e.to_string())),
+        // Explicit user-declared repair of a stale primary checkout binding.
+        // Only ever called from the sanctioned `harr workspace rebind` entry
+        // point, never from an automatic launch/validation path.
+        "rebind" if args.len() == 3 => {
+            crate::server::workspace_store::rebind_primary(path, &args[2])
+        }
         "add" | "remove" if args.len() == 4 => {
             let revision = match args[3].parse::<u64>() {
                 Ok(revision) if revision > 0 => revision,
@@ -355,6 +364,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             };
             crate::server::workspace_store::mutate(path, revision, &args[2], operation == "add")
                 .and_then(|_| crate::server::workspace_store::admin_view(path))
+                .and_then(|view| serde_json::to_value(view).map_err(|e| e.to_string()))
         }
         _ => {
             eprintln!("Invalid workspace-admin operation or arguments");
