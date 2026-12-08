@@ -351,7 +351,9 @@ pub(crate) fn run(args: &[String]) -> i32 {
         // Explicit user-declared repair of a stale primary checkout binding.
         // Only ever called from the sanctioned `harr workspace rebind` entry
         // point, never from an automatic launch/validation path.
-        "rebind" if args.len() == 3 => crate::server::workspace_store::rebind_primary(path, &args[2]),
+        "rebind" if args.len() == 3 => {
+            crate::server::workspace_store::rebind_primary(path, &args[2])
+        }
         "add" | "remove" if args.len() == 4 => {
             let revision = match args[3].parse::<u64>() {
                 Ok(revision) if revision > 0 => revision,
