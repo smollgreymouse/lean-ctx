@@ -28,12 +28,8 @@ jobs:
           - target: aarch64-unknown-linux-musl
             os: ubuntu-22.04-arm
             musl: true
-          - target: x86_64-apple-darwin
-            os: macos-15-intel
-            macos_deployment_target: "11.0"
-          - target: aarch64-apple-darwin
-            os: macos-15
-            macos_deployment_target: "11.0"
+    # macOS targets are deliberately absent: the macOS build has been broken
+    # for a long time and is frozen; harr consumes the linux-gnu binary only.
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
