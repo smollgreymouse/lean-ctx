@@ -28,7 +28,13 @@ pub(crate) fn verify_integrity() -> bool {
 }
 
 pub(crate) fn is_official_origin() -> bool {
-    ORIGIN_REPO.contains("yvgude/lean-ctx") && ORIGIN_NAME == "lean-ctx"
+    // Official means built from one of the maintained sources: the upstream
+    // repository or the Harr fork that ships pinned downstream builds. Both
+    // keep the unmodified package name; anything else trips the rebrand
+    // warning for generic (non-Harr) builds.
+    ORIGIN_NAME == "lean-ctx"
+        && (ORIGIN_REPO.contains("yvgude/lean-ctx")
+            || ORIGIN_REPO.contains("smollgreymouse/lean-ctx"))
 }
 
 pub(crate) struct IntegrityReport {

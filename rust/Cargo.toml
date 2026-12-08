@@ -27,7 +27,9 @@ edition = "2024"
 autobins = false
 description = "LeanCTX Engine: the open-source runtime for the Context Gateway for AI Systems. CLI, MCP server, and supported proxy integrations."
 license = "Apache-2.0"
-repository = "https://github.com/yvgude/lean-ctx"
+# Harr fork origin: the binary's provenance line reports where the code it
+# runs actually lives. Upstream stays credited via homepage and attribution.
+repository = "https://github.com/smollgreymouse/lean-ctx"
 homepage = "https://leanctx.com"
 readme = "README.md"
 keywords = ["mcp", "llm", "tokens", "compression", "ai"]
