@@ -35,6 +35,10 @@ jobs:
             os: macos-15
             macos_deployment_target: "11.0"
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -70,10 +74,18 @@ jobs:
         with:
           name: lean-ctx-${{ matrix.target }}
           path: lean-ctx-${{ matrix.target }}.tar.gz
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject_path: lean-ctx-${{ matrix.target }}.tar.gz
 
   build-windows:
     name: Build x86_64-pc-windows-msvc
     runs-on: windows-2025
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -94,6 +106,10 @@ jobs:
         with:
           name: lean-ctx-x86_64-pc-windows-msvc
           path: lean-ctx-x86_64-pc-windows-msvc.zip
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject_path: lean-ctx-x86_64-pc-windows-msvc.zip
 
   release:
     name: Publish Harr binary release
