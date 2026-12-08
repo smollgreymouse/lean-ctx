@@ -1289,8 +1289,8 @@ pub(crate) fn reconcile_metadata(path: &Path) -> Result<(), String> {
 /// wrong store, not authorization: authorization is the user's own invocation.
 pub(crate) fn rebind_primary(path: &Path, root: &str) -> Result<serde_json::Value, String> {
     let root = validate_root(root)?;
-    let current = binding_for_root(&root)
-        .ok_or_else(|| "Path is not a valid Git checkout".to_string())?;
+    let current =
+        binding_for_root(&root).ok_or_else(|| "Path is not a valid Git checkout".to_string())?;
     let outcome;
     #[cfg(unix)]
     {
@@ -1381,7 +1381,7 @@ fn rebind_primary_locked(
             return Err(
                 "Workspace store has no checkout binding metadata for its current revision"
                     .to_string(),
-            )
+            );
         }
     };
     let stored = match metadata.checkout_bindings.get(&value.primary) {
