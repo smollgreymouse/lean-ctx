@@ -77,7 +77,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject_path: lean-ctx-${{ matrix.target }}.tar.gz
+          subject-path: lean-ctx-${{ matrix.target }}.tar.gz
 
   build-windows:
     name: Build x86_64-pc-windows-msvc
@@ -109,7 +109,7 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject_path: lean-ctx-x86_64-pc-windows-msvc.zip
+          subject-path: lean-ctx-x86_64-pc-windows-msvc.zip
 
   release:
     name: Publish Harr binary release
