@@ -109,7 +109,11 @@ impl McpSandbox {
             // unfixed dispatch would burn the once-per-session flag right there.
             // `LEAN_CTX_QUIET` is intentionally NOT set — it suppresses the
             // autonomy briefing this test asserts on.
-            .env("LEAN_CTX_PROJECT_ROOT", &self.project);
+            // Auto-preload is opt-in since auto_preload defaults off; this test
+            // exercises the #990 json-first briefing-survival mechanics, so it
+            // opts the sandbox session in explicitly.
+            .env("LEAN_CTX_PROJECT_ROOT", &self.project)
+            .env("LEAN_CTX_AUTO_PRELOAD", "1");
         cmd
     }
 

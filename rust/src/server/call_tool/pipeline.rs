@@ -782,7 +782,7 @@ pub(in crate::server) async fn reversible_post_process(
     let legacy_context_allowed = !crate::core::policy::runtime::is_active();
     let auto_context = auto_context.filter(|_| legacy_context_allowed);
     let had_auto_context = auto_context.is_some();
-    let mut had_legacy_context = had_auto_context;
+    let had_legacy_context = had_auto_context;
     let had_budget_warning = budget_warning.is_some();
     let had_throttle_warning = throttle_warning.is_some();
 
@@ -813,35 +813,12 @@ pub(in crate::server) async fn reversible_post_process(
         }
     }
 
-    if !is_raw_shell
-        && legacy_context_allowed
-        && name != "ctx_memory"
-        && let Some(hint) = crate::core::shared_context::session_start_hint()
-    {
-        had_legacy_context = true;
-        result_text = format!("{hint}\n\n{result_text}");
-    }
     if let Some(warning) = throttle_warning {
         result_text = format!("{result_text}\n\n{warning}");
     }
 
     if let Some(bw) = budget_warning {
         result_text = format!("{result_text}\n\n{bw}");
-    }
-
-    // Additive, best-effort reference advice. Resolver failures become empty
-    // advice, so normal Context Gate output is never affected.
-    if legacy_context_allowed && matches!(name, "ctx_read" | "ctx_search" | "ctx_compose") {
-        let query = helpers::get_str(args, "query")
-            .or_else(|| helpers::get_str(args, "task"))
-            .unwrap_or_default();
-        if !query.is_empty() {
-            let advice = context_gate::knowledge_advice(&query);
-            if let Some(hint) = advice.additional_context_hint {
-                had_legacy_context = true;
-                result_text = format!("{result_text}\n\n{hint}");
-            }
-        }
     }
 
     // Gated on `!machine_readable` (short-circuits before the swap) so a

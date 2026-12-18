@@ -534,18 +534,6 @@ fn terms(value: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn session_start_hint() -> Option<String> {
-    let entries = SharedContext::default().get_recent(3).ok()?;
-    (!entries.is_empty()).then(|| {
-        let facts = entries
-            .iter()
-            .map(|entry| format!("- [{} · {}] {}", entry.category, entry.agent, entry.content))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("--- SHARED CONTEXT ---\n{facts}")
-    })
-}
-
 fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

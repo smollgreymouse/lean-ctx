@@ -35,7 +35,8 @@ fn make_disabled_state() -> AutonomyState {
 #[test]
 #[serial_test::serial]
 fn session_lifecycle_fires_once() {
-    let state = make_state();
+    let mut state = make_state();
+    state.config.auto_preload = true;
     let mut cache = SessionCache::new();
 
     let project = tempfile::tempdir().expect("project tempdir");
@@ -88,7 +89,8 @@ fn session_lifecycle_fires_once() {
 #[test]
 #[serial_test::serial]
 fn session_lifecycle_warm_graph_with_task_fires_once() {
-    let state = make_state();
+    let mut state = make_state();
+    state.config.auto_preload = true;
     let mut cache = SessionCache::new();
 
     let project = tempfile::tempdir().expect("project tempdir");
@@ -312,10 +314,13 @@ fn shell_hint_disabled() {
 }
 
 #[test]
-fn config_defaults_all_enabled() {
+fn config_defaults_preload_opt_in() {
     let cfg = AutonomyConfig::default();
     assert!(cfg.enabled);
-    assert!(cfg.auto_preload);
+    // Auto-preload is opt-in: the once-per-session overview/preload blob
+    // must not attach itself to the first tool result unless explicitly
+    // enabled (env `LEAN_CTX_AUTO_PRELOAD` or config.toml `[autonomy]`).
+    assert!(!cfg.auto_preload);
     assert!(cfg.auto_dedup);
     assert!(cfg.auto_related);
     assert!(cfg.silent_preload);

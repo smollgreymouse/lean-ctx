@@ -131,7 +131,7 @@ Controls autonomous background behaviors (preload, dedup, consolidation)
 
 - `auto_consolidate` (bool, default `true`) — Auto-consolidate knowledge periodically
 - `auto_dedup` (bool, default `true`) — Auto-deduplicate repeated reads
-- `auto_preload` (bool, default `true`) — Auto-preload related files on first read
+- `auto_preload` (bool, default `false`) — Auto-preload related files on first read
 - `auto_related` (bool, default `true`) — Auto-load graph-related files
 - `cognition_loop_enabled` (bool, default `true` — env `LEAN_CTX_COGNITION_LOOP_ENABLED`) — Enable the background cognition loop (periodic knowledge consolidation)
 - `cognition_loop_interval_secs` (u64, default `3600` — env `LEAN_CTX_COGNITION_LOOP_INTERVAL_SECS`) — Seconds between cognition loop iterations
