@@ -192,6 +192,7 @@ impl LeanCtxServer {
 
         let output_tokens = original.saturating_sub(saved);
         let session_id = self.session.read().await.id.clone();
+        let meter_agent_id = self.presence_agent_id.read().await.clone();
         let model = std::env::var("LEAN_CTX_MODEL").unwrap_or_else(|_| "unknown".to_string());
         if let Err(error) = crate::core::measurement::MeasurementFramework::from_data_dir()
             .record_tool_call(&session_id, tool, 0, original as u64, saved as u64, &model)
@@ -204,7 +205,8 @@ impl LeanCtxServer {
                 original as u64,
                 output_tokens as u64,
                 saved as u64,
-            ),
+            )
+            .with_attribution(meter_agent_id, Some(session_id)),
         );
         crate::core::stats::record_at_turn(
             tool,
