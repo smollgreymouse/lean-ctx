@@ -372,7 +372,7 @@ impl ProfileAutonomy {
         self.enabled.unwrap_or(true)
     }
     pub fn auto_preload_effective(&self) -> bool {
-        self.auto_preload.unwrap_or(true)
+        self.auto_preload.unwrap_or(false)
     }
     pub fn auto_dedup_effective(&self) -> bool {
         self.auto_dedup.unwrap_or(true)

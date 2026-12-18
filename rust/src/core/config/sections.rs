@@ -595,7 +595,7 @@ impl Default for AutonomyConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            auto_preload: true,
+            auto_preload: false,
             auto_dedup: true,
             auto_related: true,
             auto_consolidate: true,
