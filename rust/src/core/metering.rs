@@ -256,6 +256,8 @@ mod tests {
             input_tokens: input,
             output_tokens: input - saved,
             savings_tokens: saved,
+            agent_id: None,
+            session_id: None,
         };
         store
             .append(&at("2026-10-01T23:59:59Z", "ctx_read", 1_000, 900))
