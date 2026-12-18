@@ -38,6 +38,16 @@ pub struct MeterEntry {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub savings_tokens: u64,
+    /// MCP agent identity, process-scoped. This is the join key to
+    /// `cost_attribution.agents` (which carries the host type: zcode/codex/
+    /// opencode) — hosts mint their own session ids with different formats,
+    /// so cross-agent aggregation must go through this key, not session ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// LeanCTX session id for this call. Informational: its semantics are
+    /// host-specific and it may rotate inside one process (session restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl MeterEntry {
@@ -54,7 +64,21 @@ impl MeterEntry {
             input_tokens,
             output_tokens,
             savings_tokens,
+            agent_id: None,
+            session_id: None,
         }
+    }
+
+    /// Attach attribution at the call site when both ids are known.
+    #[must_use]
+    pub fn with_attribution(
+        mut self,
+        agent_id: Option<String>,
+        session_id: Option<String>,
+    ) -> Self {
+        self.agent_id = agent_id;
+        self.session_id = session_id;
+        self
     }
 }
 
@@ -232,6 +256,8 @@ mod tests {
             input_tokens: input,
             output_tokens: input - saved,
             savings_tokens: saved,
+            agent_id: None,
+            session_id: None,
         };
         store
             .append(&at("2026-10-01T23:59:59Z", "ctx_read", 1_000, 900))
@@ -276,5 +302,24 @@ mod tests {
             42_u8
         });
         assert_eq!(task.await.unwrap(), 42);
+    }
+
+    #[test]
+    fn attribution_round_trips_and_legacy_lines_still_parse() {
+        let entry = MeterEntry::new("ctx_knowledge", 10, 20, 0)
+            .with_attribution(Some("mcp-4080086".into()), Some("sess-abc".into()));
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(line.contains(r#""agent_id":"mcp-4080086""#));
+        assert!(line.contains(r#""session_id":"sess-abc""#));
+        let parsed: MeterEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed.agent_id.as_deref(), Some("mcp-4080086"));
+        assert_eq!(parsed.session_id.as_deref(), Some("sess-abc"));
+
+        // A line written before attribution existed must keep parsing, with
+        // both ids defaulting to None (skip_serializing keeps old readers
+        // working too).
+        let legacy = r#"{"timestamp":"2026-12-18T14:11:39Z","tool_name":"ctx_read","input_tokens":5,"output_tokens":4,"savings_tokens":1}"#;
+        let old: MeterEntry = serde_json::from_str(legacy).unwrap();
+        assert!(old.agent_id.is_none() && old.session_id.is_none());
     }
 }

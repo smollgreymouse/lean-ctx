@@ -355,6 +355,27 @@ impl LeanCtxServer {
 
             let output_token_estimate = crate::core::tokens::count_tokens(&output.text) as u32;
 
+            // Unmeasured tools (ctx_call-dispatched capabilities such as
+            // ctx_knowledge/ctx_memory and any handler without its own
+            // measurement) still owe metering real numbers: charge the args
+            // JSON as input and the delivered text as output, so the
+            // memory-vs-research token economics stay measurable (mimir).
+            // Measured tools keep their own exact numbers.
+            let (meter_original, meter_saved) = if output.original_tokens > 0 {
+                (output.original_tokens, output.saved_tokens)
+            } else {
+                // Metering stores output as original − saved, which caps
+                // output at input; max/min keeps the per-call token SUM
+                // (input + output) exact for either side being larger.
+                let input_estimate = crate::core::tokens::count_tokens(
+                    &serde_json::to_string(args_map).unwrap_or_default(),
+                );
+                let delivered = output_token_estimate as usize;
+                let big = input_estimate.max(delivered);
+                let small = input_estimate.min(delivered);
+                (big, big - small)
+            };
+
             if let Some(ref path) = output.path {
                 {
                     // Skip ledger record for ctx_read — it's recorded in post_dispatch
@@ -378,8 +399,8 @@ impl LeanCtxServer {
                 }
                 self.record_call_with_path(
                     name,
-                    output.original_tokens,
-                    output.saved_tokens,
+                    meter_original,
+                    meter_saved,
                     output.mode,
                     Some(path),
                     handler_ms,
@@ -388,8 +409,8 @@ impl LeanCtxServer {
             } else {
                 self.record_call_with_timing(
                     name,
-                    output.original_tokens,
-                    output.saved_tokens,
+                    meter_original,
+                    meter_saved,
                     output.mode,
                     handler_ms,
                 )
