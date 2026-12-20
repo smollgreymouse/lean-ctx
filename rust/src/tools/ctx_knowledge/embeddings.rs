@@ -99,8 +99,20 @@ pub(crate) fn engine_status_line() -> String {
         if crate::core::embeddings::try_shared_engine().is_some() {
             return "loaded".to_string();
         }
+        // Real load-failure reason (PR-A): the old line said "loads on first
+        // use" even when a cached failure made that impossible — the model
+        // files were present while the ONNX Runtime was unusable.
+        if let Some(reason) = crate::core::embeddings::shared_engine_failure() {
+            return format!("engine load failed: {reason}");
+        }
         if EmbeddingEngine::is_available() {
-            return "model present, engine loads on first use".to_string();
+            return match crate::core::ort_environment::resolved_ort_dylib_path() {
+                Ok(path) => format!(
+                    "model present, engine loads on first use (runtime: {})",
+                    path.display()
+                ),
+                Err(error) => format!("off (model present, ONNX Runtime unavailable: {error})"),
+            };
         }
         if embeddings_auto_download_allowed() {
             return "model missing — downloads in background on first semantic need".to_string();
@@ -180,8 +192,28 @@ pub(crate) fn handle_embeddings_reindex(project_root: &str) -> String {
         };
 
         let Some(engine) = embedding_engine() else {
-            return "Embeddings model not available. Set LEAN_CTX_EMBEDDINGS_AUTO_DOWNLOAD=1 to allow auto-download, then re-run."
-                    .to_string();
+            // PR-A: name the real cause instead of a generic "model not
+            // available" (live case: ONNX Runtime missing/old while the model
+            // files were present, and a cached load failure lasting forever).
+            let reason = crate::core::embeddings::shared_engine_failure()
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_else(|| {
+                    if EmbeddingEngine::is_available() {
+                        match crate::core::ort_environment::resolved_ort_dylib_path() {
+                            Ok(path) => format!(
+                                " (model present, runtime: {})",
+                                path.display()
+                            ),
+                            Err(error) => format!(" (model present, ONNX Runtime unavailable: {error})"),
+                        }
+                    } else {
+                        " (model files missing)".to_string()
+                    }
+                });
+            return format!(
+                "Embedding engine unavailable{reason}. Fix the cause and re-run; \
+                 LEAN_CTX_EMBEDDINGS_AUTO_DOWNLOAD=1 allows a model download when files are missing."
+            );
         };
 
         // Rebuild + save under the per-project lock, reloading knowledge inside
