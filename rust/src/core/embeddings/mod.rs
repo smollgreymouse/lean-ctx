@@ -750,8 +750,28 @@ pub fn cosine_similarity_raw(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[cfg(feature = "embeddings")]
-static SHARED_ENGINE: std::sync::OnceLock<anyhow::Result<EmbeddingEngine>> =
-    std::sync::OnceLock::new();
+static SHARED_ENGINE: Mutex<Option<&'static EmbeddingEngine>> = Mutex::new(None);
+
+/// Last engine-load failure and when it happened. The previous
+/// `OnceLock<anyhow::Result<…>>` cached `Err` for the whole process — one
+/// early failure (e.g. ONNX Runtime 1.21 present while the binary needs ≥
+/// 1.24, runtime installed afterwards) poisoned every later call, and
+/// `embeddings status` kept reporting the model as "present" (live case
+/// 2026-12-20). The failure is now retried after
+/// [`LOAD_RETRY_COOLDOWN_SECS`].
+#[cfg(feature = "embeddings")]
+static SHARED_ENGINE_FAILURE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+
+/// Minimum delay before retrying a failed engine load, so a persistently
+/// broken environment doesn't re-run ONNX init (or a download probe) on
+/// every call. Mirrors the tool-side warm-up retry window.
+#[cfg(feature = "embeddings")]
+const LOAD_RETRY_COOLDOWN_SECS: u64 = 60;
+
+/// Serializes load attempts: callers racing a cold/failed engine must not all
+/// run ONNX init concurrently. The cache is re-checked inside the gate.
+#[cfg(feature = "embeddings")]
+static SHARED_ENGINE_LOAD_GATE: Mutex<()> = Mutex::new(());
 
 /// Global singleton embedding engine. Loaded once, shared across all consumers.
 /// Returns None if the embeddings feature is disabled or the model fails to load.
@@ -763,20 +783,76 @@ pub fn shared_engine() -> Option<&'static EmbeddingEngine> {
 }
 
 /// Global singleton embedding engine with the load error preserved for callers
-/// that can surface diagnostics to users.
+/// that can surface diagnostics to users. A failed load is retried after
+/// [`LOAD_RETRY_COOLDOWN_SECS`] instead of being cached forever.
 #[cfg(feature = "embeddings")]
 pub fn shared_engine_result() -> anyhow::Result<&'static EmbeddingEngine> {
-    SHARED_ENGINE
-        .get_or_init(EmbeddingEngine::load_default)
-        .as_ref()
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    if let Ok(guard) = SHARED_ENGINE.lock()
+        && let Some(engine) = guard.as_ref()
+    {
+        return Ok(engine);
+    }
+    let _gate = SHARED_ENGINE_LOAD_GATE.lock();
+    // Re-check under the gate: a concurrent caller may have loaded it.
+    if let Ok(guard) = SHARED_ENGINE.lock()
+        && let Some(engine) = guard.as_ref()
+    {
+        return Ok(engine);
+    }
+    // A recent failure short-circuits with the recorded reason instead of
+    // re-running the (possibly expensive) load.
+    if let Ok(fail) = SHARED_ENGINE_FAILURE.lock()
+        && let Some((reason, at)) = fail.as_ref()
+    {
+        let elapsed = at.elapsed();
+        if elapsed < std::time::Duration::from_secs(LOAD_RETRY_COOLDOWN_SECS) {
+            let wait = (LOAD_RETRY_COOLDOWN_SECS - elapsed.as_secs()).max(1);
+            return Err(anyhow::anyhow!("{reason} (retry in ~{wait}s)"));
+        }
+    }
+    match EmbeddingEngine::load_default() {
+        Ok(engine) => {
+            // Process-lifetime singleton: leak one box so consumers can keep
+            // taking `&'static EmbeddingEngine` as before.
+            let leaked: &'static EmbeddingEngine = Box::leak(Box::new(engine));
+            if let Ok(mut guard) = SHARED_ENGINE.lock() {
+                *guard = Some(leaked);
+            }
+            if let Ok(mut fail) = SHARED_ENGINE_FAILURE.lock() {
+                *fail = None;
+            }
+            Ok(leaked)
+        }
+        Err(error) => {
+            let reason = format!("{error:#}");
+            if let Ok(mut fail) = SHARED_ENGINE_FAILURE.lock() {
+                *fail = Some((reason.clone(), std::time::Instant::now()));
+            }
+            Err(anyhow::anyhow!(reason))
+        }
+    }
+}
+
+/// Reason of the most recent engine-load failure, if the engine is not loaded
+/// (once it loads, any earlier failure is stale). Lets diagnostics surface the
+/// real cause instead of a generic "model not available".
+#[cfg(feature = "embeddings")]
+pub fn shared_engine_failure() -> Option<String> {
+    let engine_loaded = SHARED_ENGINE.lock().ok().is_some_and(|g| g.is_some());
+    if engine_loaded {
+        return None;
+    }
+    SHARED_ENGINE_FAILURE
+        .lock()
+        .ok()
+        .and_then(|fail| fail.as_ref().map(|(reason, _)| reason.clone()))
 }
 
 /// Non-blocking variant: returns the engine ONLY if already loaded.
 /// Never triggers model loading or download. Safe to call on hot paths.
 #[cfg(feature = "embeddings")]
 pub fn try_shared_engine() -> Option<&'static EmbeddingEngine> {
-    SHARED_ENGINE.get()?.as_ref().ok()
+    SHARED_ENGINE.lock().ok().and_then(|guard| *guard)
 }
 
 /// Resolve the deterministic-inference policy (#895): the
@@ -995,10 +1071,10 @@ mod tests {
     }
 
     // NOTE: `try_shared_engine_returns_none_when_not_initialized` lives in
-    // `tests/embeddings_shared_engine.rs` (own process). SHARED_ENGINE is a
-    // process-wide OnceLock: in the unit-test suite any sibling test that
-    // legitimately loads the engine (or #551 background activation) would
-    // initialize it first and make the assertion order-dependent/flaky.
+    // `tests/suite/embeddings_shared_engine.rs` (own process). The shared
+    // engine slot is process-wide state: in the unit-test suite any sibling
+    // test that legitimately loads the engine (or #551 background activation)
+    // would initialize it first and make the assertion order-dependent/flaky.
 
     /// Live proof for GL #397: loads a real HuggingFace repo through the
     /// `hf:org/repo@rev` scheme (download → SHA-256 lockfile → tokenizer.json →
