@@ -14,7 +14,7 @@ use std::io::Write as _;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::config::{SearchConfig, TrailQueryMode};
 
@@ -70,7 +70,7 @@ fn query_field(mode: TrailQueryMode, query: &str) -> Value {
             let tokens: Vec<String> = query
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
                 .filter(|part| !part.is_empty())
-                .map(|part| part.to_lowercase())
+                .map(str::to_lowercase)
                 .collect();
             json!(tokens)
         }
@@ -84,7 +84,7 @@ fn exact_pinned(query: &str, shown: &[(String, f64)]) -> Value {
     let terms: Vec<String> = query
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|term| term.len() >= 3)
-        .map(|term| term.to_ascii_lowercase())
+        .map(str::to_ascii_lowercase)
         .collect();
     if terms.is_empty() {
         return Value::Null;
@@ -100,7 +100,7 @@ fn exact_pinned(query: &str, shown: &[(String, f64)]) -> Value {
 }
 
 /// Append one line under the companion-file lock, rotating at `max_lines`.
-fn append_line(value: Value, max_lines: usize) {
+fn append_line(value: &Value, max_lines: usize) {
     use fs2::FileExt;
 
     let Some(path) = trail_path() else {
@@ -133,7 +133,10 @@ fn append_line(value: Value, max_lines: usize) {
         }
         let mut line = serde_json::to_vec(&value).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
         file.write_all(&line)
     })();
     drop(lock);
@@ -174,7 +177,7 @@ pub fn record_find(
         "deep": deep.iter().map(|(handle, _)| json!(handle)).collect::<Vec<_>>(),
         "exact": exact_pinned(query, shown),
     });
-    append_line(value, search.trail_max_lines);
+    append_line(&value, search.trail_max_lines);
 }
 
 /// Record one proxied `call`: handle, outcome, coarse error kind. Arguments
@@ -193,7 +196,7 @@ pub fn record_call(
         "ok": ok,
         "error_kind": error_kind,
     });
-    append_line(value, TRAIL_MAX_LINES);
+    append_line(&value, TRAIL_MAX_LINES);
 }
 
 /// Record a `refresh` (catalog rebuild + navigation find).
@@ -203,7 +206,7 @@ pub fn record_refresh(attribution: Option<&CallAttribution>) {
         "ts": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
         "attribution": attribution_fields(attribution),
     });
-    append_line(value, TRAIL_MAX_LINES);
+    append_line(&value, TRAIL_MAX_LINES);
 }
 
 #[cfg(test)]
@@ -212,7 +215,10 @@ mod tests {
 
     #[test]
     fn query_field_modes() {
-        assert_eq!(query_field(TrailQueryMode::Full, "Find  CodeGraph!"), json!("Find  CodeGraph!"));
+        assert_eq!(
+            query_field(TrailQueryMode::Full, "Find  CodeGraph!"),
+            json!("Find  CodeGraph!")
+        );
         assert_eq!(
             query_field(TrailQueryMode::Tokens, "Find  CodeGraph!"),
             json!(["find", "codegraph"])
@@ -229,12 +235,18 @@ mod tests {
         // Pin requires the tool's exact bare NAME as a query term — the
         // server name alone ("codegraph") does not pin; that case is the
         // key-bonus layer's job.
-        assert_eq!(exact_pinned("codegraph pin index status", &shown), Value::Null);
+        assert_eq!(
+            exact_pinned("codegraph pin index status", &shown),
+            Value::Null
+        );
         assert_eq!(
             exact_pinned("run codegraph_explore for me", &shown),
             json!("codegraph::codegraph_explore")
         );
-        assert_eq!(exact_pinned("verify_namespace for repo", &shown), json!("gitlab::verify_namespace"));
+        assert_eq!(
+            exact_pinned("verify_namespace for repo", &shown),
+            json!("gitlab::verify_namespace")
+        );
         assert_eq!(exact_pinned("namespace path things", &shown), Value::Null);
         // Short terms (<3 chars) never pin, mirroring the structural boost.
         assert_eq!(exact_pinned("ci", &shown), Value::Null);
@@ -245,6 +257,17 @@ mod tests {
         // record_find returns before touching the disk for empty queries;
         // assert the observable contract: no panic and no file creation in a
         // state_dir-less environment (path resolution is best-effort).
-        record_find(None, "   ", "legacy", 3, 10, 2, 0, &[], &[], &SearchConfig::default());
+        record_find(
+            None,
+            "   ",
+            "legacy",
+            3,
+            10,
+            2,
+            0,
+            &[],
+            &[],
+            &SearchConfig::default(),
+        );
     }
 }

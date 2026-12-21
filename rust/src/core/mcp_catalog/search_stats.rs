@@ -24,7 +24,6 @@ struct FindEvent {
     key: String,
     query: String,
     mode: String,
-    top_n: usize,
     shown: Vec<String>,
     deep: Vec<String>,
 }
@@ -54,9 +53,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
                 .iter()
                 .filter_map(|item| match item {
                     Value::String(handle) => Some(handle.clone()),
-                    Value::Object(map) => {
-                        map.get("h").and_then(Value::as_str).map(str::to_string)
-                    }
+                    Value::Object(map) => map.get("h").and_then(Value::as_str).map(str::to_string),
                     _ => None,
                 })
                 .collect()
@@ -64,7 +61,10 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_trail(content: &str, since: Option<&str>) -> (Vec<FindEvent>, Vec<(String, String, String)>, usize) {
+fn parse_trail(
+    content: &str,
+    since: Option<&str>,
+) -> (Vec<FindEvent>, Vec<(String, String, String)>, usize) {
     let mut finds = Vec::new();
     let mut calls = Vec::new();
     let mut refreshes = 0usize;
@@ -73,9 +73,9 @@ fn parse_trail(content: &str, since: Option<&str>) -> (Vec<FindEvent>, Vec<(Stri
             continue;
         };
         let kind = event.get("event").and_then(Value::as_str).unwrap_or("");
-        if since.is_some() {
+        if let Some(since) = since {
             let ts = event.get("ts").and_then(Value::as_str).unwrap_or("");
-            if ts.as_bytes() < since.unwrap().as_bytes() {
+            if ts.as_bytes() < since.as_bytes() {
                 continue;
             }
         }
@@ -114,10 +114,6 @@ fn parse_trail(content: &str, since: Option<&str>) -> (Vec<FindEvent>, Vec<(Stri
                         .and_then(Value::as_str)
                         .unwrap_or("legacy")
                         .to_string(),
-                    top_n: event
-                        .get("top_n")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize,
                     shown,
                     deep,
                 });
@@ -159,15 +155,14 @@ pub fn stats_report_from(content: &str, since: Option<&str>) -> String {
     let mut chains: Vec<Chain> = Vec::new();
     let mut open: HashMap<String, usize> = HashMap::new();
     for find in &finds {
-        match open.get(&find.key).copied() {
-            Some(index) => chains[index].finds.push(find.clone()),
-            None => {
-                chains.push(Chain {
-                    finds: vec![find.clone()],
-                    taken: None,
-                });
-                open.insert(find.key.clone(), chains.len() - 1);
-            }
+        if let Some(index) = open.get(&find.key).copied() {
+            chains[index].finds.push(find.clone());
+        } else {
+            chains.push(Chain {
+                finds: vec![find.clone()],
+                taken: None,
+            });
+            open.insert(find.key.clone(), chains.len() - 1);
         }
     }
     let mut failed_calls = 0usize;
@@ -225,49 +220,42 @@ pub fn stats_report_from(content: &str, since: Option<&str>) -> String {
             }
         }
         let last = chain.finds.last().expect("chains always have finds");
-        match last.shown.iter().position(|handle| handle == taken) {
-            Some(index) => {
-                let position = index + 1;
-                positions.push(position);
-                if position == 1 {
-                    win_first += 1;
-                }
-                if chain.finds.len() == 1 {
-                    single_find_chains += 1;
-                } else {
-                    multi_find_chains += 1;
-                }
-                cards_per_call += last.shown.len();
-                if chain.finds.len() > 1 {
-                    registry.push(format!(
-                        "  REFORMULATED: {} | {}  ->  {taken} (pos {position})",
-                        chain.finds
-                            .iter()
-                            .take(chain.finds.len() - 1)
-                            .map(|find| find.query.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" | "),
-                        last.query
-                    ));
-                } else {
-                    registry.push(format!("  HIT: {} -> {taken} (pos {position})", last.query));
-                }
+        if let Some(index) = last.shown.iter().position(|handle| handle == taken) {
+            let position = index + 1;
+            positions.push(position);
+            if position == 1 {
+                win_first += 1;
             }
-            None => {
-                let class = classify(last, taken).unwrap_or("not_found");
-                *classes.entry(class).or_default() += 1;
+            if chain.finds.len() == 1 {
+                single_find_chains += 1;
+            } else {
+                multi_find_chains += 1;
+            }
+            cards_per_call += last.shown.len();
+            if chain.finds.len() > 1 {
                 registry.push(format!(
-                    "  BLIND CALL: {}  ->  {taken}",
+                    "  REFORMULATED: {} | {}  ->  {taken} (pos {position})",
+                    chain
+                        .finds
+                        .iter()
+                        .take(chain.finds.len() - 1)
+                        .map(|find| find.query.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | "),
                     last.query
                 ));
+            } else {
+                registry.push(format!("  HIT: {} -> {taken} (pos {position})", last.query));
             }
+        } else {
+            let class = classify(last, taken).unwrap_or("not_found");
+            *classes.entry(class).or_default() += 1;
+            registry.push(format!("  BLIND CALL: {}  ->  {taken}", last.query));
         }
     }
 
-    let sessions: std::collections::HashSet<String> = finds
-        .iter()
-        .map(|find| find.key.clone())
-        .collect();
+    let sessions: std::collections::HashSet<String> =
+        finds.iter().map(|find| find.key.clone()).collect();
     let sessions = sessions.len();
     let taken_chains = chains.iter().filter(|chain| chain.taken.is_some()).count();
     let total_finds = finds.len();
@@ -304,9 +292,8 @@ pub fn stats_report_from(content: &str, since: Option<&str>) -> String {
                 let sum: usize = finds_per_taken.iter().sum();
                 format!("{:.2}", sum as f64 / finds_per_taken.len() as f64)
             }),
-            (calls_with_label > 0).then(|| {
-                format!("{:.2}", cards_per_call as f64 / calls_with_label as f64)
-            }),
+            (calls_with_label > 0)
+                .then(|| { format!("{:.2}", cards_per_call as f64 / calls_with_label as f64) }),
             mode_counts
         ));
     }

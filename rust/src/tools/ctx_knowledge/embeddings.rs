@@ -200,11 +200,10 @@ pub(crate) fn handle_embeddings_reindex(project_root: &str) -> String {
                 .unwrap_or_else(|| {
                     if EmbeddingEngine::is_available() {
                         match crate::core::ort_environment::resolved_ort_dylib_path() {
-                            Ok(path) => format!(
-                                " (model present, runtime: {})",
-                                path.display()
-                            ),
-                            Err(error) => format!(" (model present, ONNX Runtime unavailable: {error})"),
+                            Ok(path) => format!(" (model present, runtime: {})", path.display()),
+                            Err(error) => {
+                                format!(" (model present, ONNX Runtime unavailable: {error})")
+                            }
                         }
                     } else {
                         " (model files missing)".to_string()

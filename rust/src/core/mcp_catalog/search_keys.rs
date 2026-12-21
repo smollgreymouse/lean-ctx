@@ -55,7 +55,7 @@ impl NormalizedKey {
 pub fn normalize(text: &str) -> Vec<String> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|part| !part.is_empty())
-        .map(|part| part.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
@@ -64,7 +64,7 @@ pub fn normalize(text: &str) -> Vec<String> {
 pub fn name_parts(tool: &str) -> Vec<String> {
     tool.split('_')
         .filter(|part| part.chars().count() >= 2)
-        .map(|part| part.to_lowercase())
+        .map(str::to_lowercase)
         .collect()
 }
 
@@ -99,13 +99,17 @@ impl SearchKeys {
             for key in entry.keys.iter().take(MAX_KEYS_PER_HANDLE) {
                 let tokens = normalize(key);
                 if tokens.is_empty() {
-                    keys.rejected
-                        .push(format!("{}: {key:?} — empty after normalization", entry.handle));
+                    keys.rejected.push(format!(
+                        "{}: {key:?} — empty after normalization",
+                        entry.handle
+                    ));
                     continue;
                 }
                 if tokens.len() > MAX_KEY_TOKENS {
-                    keys.rejected
-                        .push(format!("{}: {key:?} — more than {MAX_KEY_TOKENS} tokens", entry.handle));
+                    keys.rejected.push(format!(
+                        "{}: {key:?} — more than {MAX_KEY_TOKENS} tokens",
+                        entry.handle
+                    ));
                     continue;
                 }
                 // A key must never duplicate another tool's bare name — as a
@@ -216,28 +220,37 @@ mod tests {
         );
         assert_eq!(keys.orphans, vec!["gitlab::missing_tool".to_string()]);
         // A key matching another tool's bare name is rejected.
-        assert!(keys
-            .rejected
-            .iter()
-            .any(|reason| reason.contains("another tool's bare name")
-                && reason.contains("search_dashboards")));
+        assert!(
+            keys.rejected
+                .iter()
+                .any(|reason| reason.contains("another tool's bare name")
+                    && reason.contains("search_dashboards"))
+        );
         assert_eq!(
-            keys.for_handle("gitlab::create_merge_request").map(|k| k.len()),
+            keys.for_handle("gitlab::create_merge_request")
+                .map(|k| k.len()),
             Some(2)
         );
-        assert_eq!(keys.for_handle("grafana::search_dashboards").map(|k| k.len()), None);
+        assert_eq!(
+            keys.for_handle("grafana::search_dashboards")
+                .map(|k| k.len()),
+            None
+        );
     }
 
     #[test]
     fn build_caps_keys_per_handle() {
         let cat = catalog();
-        let many: Vec<String> = (0..12).map(|index| format!("phrase {index} here")).collect();
+        let many: Vec<String> = (0..12)
+            .map(|index| format!("phrase {index} here"))
+            .collect();
         let keys = SearchKeys::build(
             &entries(json!([{"handle": "grafana::search_dashboards", "keys": many}])),
             &cat,
         );
         assert_eq!(
-            keys.for_handle("grafana::search_dashboards").map(|k| k.len()),
+            keys.for_handle("grafana::search_dashboards")
+                .map(|k| k.len()),
             Some(MAX_KEYS_PER_HANDLE)
         );
     }
@@ -246,7 +259,11 @@ mod tests {
     fn name_parts_drop_short_fragments() {
         assert_eq!(
             name_parts("create_merge_request"),
-            vec!["create".to_string(), "merge".to_string(), "request".to_string()]
+            vec![
+                "create".to_string(),
+                "merge".to_string(),
+                "request".to_string()
+            ]
         );
         assert_eq!(name_parts("a_b_tools"), vec!["tools".to_string()]);
     }

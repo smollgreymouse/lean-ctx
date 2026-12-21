@@ -17,10 +17,6 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod memento;
-pub mod search_keys;
-pub mod search_stats;
-pub mod search_trail;
-pub mod tool_embeddings;
 /// Browser OAuth for HTTP servers (#1391); needs the reqwest client that ships
 /// with `http-server`.
 #[cfg(feature = "http-server")]
@@ -28,11 +24,15 @@ pub(crate) mod oauth;
 pub mod pool;
 pub mod postprocess;
 pub mod router;
+pub mod search_keys;
+pub mod search_stats;
+pub mod search_trail;
+pub mod tool_embeddings;
 
 pub use catalog::Catalog;
 pub use config::{
-    GatewayConfig, GatewayServer, ResolvedTransport, SecretMementoRef, TransportKind,
-    server_allowed_in_scope, SearchConfig,
+    GatewayConfig, GatewayServer, ResolvedTransport, SearchConfig, SecretMementoRef, TransportKind,
+    server_allowed_in_scope,
 };
 pub use memento::SecretMementoStore;
 pub use router::ScoredTool;
@@ -70,13 +70,17 @@ pub async fn find(cfg: &GatewayConfig, query: &str) -> FindOutcome {
     let mut sem_weight = 0.0f64;
     if !cfg.search.legacy && cfg.search.semantic_enabled() {
         tool_embeddings::ensure_warm(&cat.entries, &keys);
-        if let Some(engine) = crate::core::embeddings::try_shared_engine()
-            && let Ok(embedding) = engine.embed_query(query)
-            && let Some(vectors) = tool_embeddings::sem_context(&cat.entries, &keys)
+        // No-embeddings builds compile the semantic layer out entirely.
+        #[cfg(feature = "embeddings")]
         {
-            query_embedding = Some(embedding);
-            sem_vectors = Some(vectors);
-            sem_weight = cfg.search.semantic_weight;
+            if let Some(engine) = crate::core::embeddings::try_shared_engine()
+                && let Ok(embedding) = engine.embed_query(query)
+                && let Some(vectors) = tool_embeddings::sem_context(&cat.entries, &keys)
+            {
+                query_embedding = Some(embedding);
+                sem_vectors = Some(vectors);
+                sem_weight = cfg.search.semantic_weight;
+            }
         }
     }
     let sem = query_embedding
@@ -93,13 +97,19 @@ pub async fn find(cfg: &GatewayConfig, query: &str) -> FindOutcome {
     } else {
         match (sem.as_ref(), tool_embeddings::state_tag()) {
             (Some(_), _) => "+semantic",
-            (_, "warming") | (_, "cold") => "warming",
+            (_, "warming" | "cold") => "warming",
             (_, "ready") => "stale", // enabled but coverage < 100%
             _ => "lexical+keys",
         }
     };
-    let scored =
-        router::shortlist(&cat, query, cfg.effective_top_n(), &cfg.search, &keys, sem.as_ref());
+    let scored = router::shortlist(
+        &cat,
+        query,
+        cfg.effective_top_n(),
+        &cfg.search,
+        &keys,
+        sem.as_ref(),
+    );
     // Deep window for the trail: a second pass at depth 30 (own BM25 build;
     // the catalog is small) so miss classes are comparable across mode flips.
     let deep = router::shortlist(&cat, query, 30, &cfg.search, &keys, sem.as_ref());

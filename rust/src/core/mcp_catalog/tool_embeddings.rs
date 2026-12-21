@@ -117,10 +117,7 @@ pub fn tool_text(entry: &CatalogEntry, keys: &SearchKeys) -> String {
         text.push_str(description);
     }
     if let Some(handle_keys) = keys.for_handle(&entry.namespaced) {
-        let rendered: Vec<String> = handle_keys
-            .iter()
-            .map(|key| key.tokens.join(" "))
-            .collect();
+        let rendered: Vec<String> = handle_keys.iter().map(|key| key.tokens.join(" ")).collect();
         text.push_str("\nkeys: ");
         text.push_str(&rendered.join("; "));
     }
@@ -161,7 +158,10 @@ fn set_warm(state: Warm) {
 
 /// Short state tag for trail mode naming: cold|warming|ready|failed.
 pub fn state_tag() -> &'static str {
-    match &*WARM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    match &*WARM_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         Warm::Cold => "cold",
         Warm::Warming => "warming",
         Warm::Ready => "ready",
@@ -174,19 +174,37 @@ pub fn state_line(semantic_enabled: bool) -> String {
     if !semantic_enabled {
         return "semantic off".to_string();
     }
-    match &*WARM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        Warm::Cold => "cold (warms on first find)".to_string(),
-        Warm::Warming => "warming (finds answer lexically meanwhile)".to_string(),
-        Warm::Ready => match index_slot().lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-            Some(index) => format!("ready ({} vector(s), model {})", index.entries.len(), index.model),
-            None => "ready (no vectors)".to_string(),
-        },
-        Warm::Failed { reason, at } => {
-            let elapsed = at.elapsed().as_secs();
-            format!(
-                "failed: {reason} (retry in ~{}s)",
-                WARM_RETRY_COOLDOWN_SECS.saturating_sub(elapsed).max(1)
-            )
+    #[cfg(not(feature = "embeddings"))]
+    {
+        return "off (binary built without embeddings feature)".to_string();
+    }
+    #[cfg(feature = "embeddings")]
+    {
+        match &*WARM_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Warm::Cold => "cold (warms on first find)".to_string(),
+            Warm::Warming => "warming (finds answer lexically meanwhile)".to_string(),
+            Warm::Ready => match index_slot()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                Some(index) => format!(
+                    "ready ({} vector(s), model {})",
+                    index.entries.len(),
+                    index.model
+                ),
+                None => "ready (no vectors)".to_string(),
+            },
+            Warm::Failed { reason, at } => {
+                let elapsed = at.elapsed().as_secs();
+                format!(
+                    "failed: {reason} (retry in ~{}s)",
+                    WARM_RETRY_COOLDOWN_SECS.saturating_sub(elapsed).max(1)
+                )
+            }
         }
     }
 }
@@ -203,34 +221,43 @@ pub fn snapshot() -> Option<Arc<ToolEmbeddingIndex>> {
 /// failure whose cooldown elapsed). Idempotent: a warming thread is never
 /// duplicated.
 pub fn ensure_warm(catalog: &[CatalogEntry], keys: &SearchKeys) {
-    if !crate::core::embeddings::background_load_allowed() {
-        // Short-lived processes (unit tests, CLI one-shots) never spawn the
-        // detached loader — same guard as the knowledge engine activation.
+    #[cfg(not(feature = "embeddings"))]
+    {
+        let _ = (catalog, keys);
         return;
     }
+    #[cfg(feature = "embeddings")]
     {
-        let mut started = WARM_STARTED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match &*WARM_STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            Warm::Cold => {}
-            Warm::Warming => return,
-            Warm::Ready => return,
-            Warm::Failed { at, .. } if at.elapsed() < Duration::from_secs(WARM_RETRY_COOLDOWN_SECS) => {
-                return;
-            }
-            Warm::Failed { .. } => {}
-        }
-        if *started {
+        if !crate::core::embeddings::background_load_allowed() {
+            // Short-lived processes (unit tests, CLI one-shots) never spawn the
+            // detached loader — same guard as the knowledge engine activation.
             return;
         }
-        *started = true;
-    }
-    set_warm(Warm::Warming);
-    let catalog: Vec<CatalogEntry> = catalog.to_vec();
-    let keys = keys.clone();
-    std::thread::spawn(move || {
-        match warm_blocking(&catalog, &keys) {
+        {
+            let mut started = WARM_STARTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let allowed = match &*WARM_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                Warm::Warming | Warm::Ready => false,
+                Warm::Failed { at, .. }
+                    if at.elapsed() < Duration::from_secs(WARM_RETRY_COOLDOWN_SECS) =>
+                {
+                    false
+                }
+                Warm::Cold | Warm::Failed { .. } => true,
+            };
+            if !allowed || *started {
+                return;
+            }
+            *started = true;
+        }
+        set_warm(Warm::Warming);
+        let catalog: Vec<CatalogEntry> = catalog.to_vec();
+        let keys = keys.clone();
+        std::thread::spawn(move || match warm_blocking(&catalog, &keys) {
             Ok(index) => {
                 *index_slot()
                     .lock()
@@ -247,55 +274,64 @@ pub fn ensure_warm(catalog: &[CatalogEntry], keys: &SearchKeys) {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
             }
-        }
-    });
+        });
+    }
 }
 
-/// Blocking full warm-up used by the thread and by `reindex` (with
-/// `force_rebuild` resetting the store first). Returns the fresh index.
+/// Blocking full warm-up used by the thread and by `reindex`. Returns the
+/// fresh index; without the embeddings feature the semantic layer is compiled
+/// out and the call reports that as an error.
 pub fn warm_blocking(
     catalog: &[CatalogEntry],
     keys: &SearchKeys,
 ) -> Result<ToolEmbeddingIndex, String> {
-    let engine = crate::core::embeddings::shared_engine()
-        .ok_or_else(|| "embedding engine unavailable".to_string())?;
-    let model = crate::core::embeddings::resolved_model_id();
-    let dimensions = engine.dimensions();
-    let mut index = ToolEmbeddingIndex::load().unwrap_or(ToolEmbeddingIndex {
-        model: model.clone(),
-        dimensions,
-        entries: Vec::new(),
-    });
-    if index.model != model || index.dimensions != dimensions {
-        // Model change → one-shot full rebuild.
-        index = ToolEmbeddingIndex {
+    #[cfg(not(feature = "embeddings"))]
+    {
+        let _ = (catalog, keys);
+        Err("embeddings feature is disabled in this build".to_string())
+    }
+    #[cfg(feature = "embeddings")]
+    {
+        let engine = crate::core::embeddings::shared_engine()
+            .ok_or_else(|| "embedding engine unavailable".to_string())?;
+        let model = crate::core::embeddings::resolved_model_id();
+        let dimensions = engine.dimensions();
+        let mut index = ToolEmbeddingIndex::load().unwrap_or(ToolEmbeddingIndex {
             model: model.clone(),
             dimensions,
             entries: Vec::new(),
-        };
-    }
-    let mut embedded = 0usize;
-    for entry in catalog {
-        let text = tool_text(entry, keys);
-        let hash = text_hash(&text);
-        let current = index
-            .entries
-            .iter()
-            .any(|existing| existing.handle == entry.namespaced && existing.text_hash == hash);
-        if current {
-            continue;
+        });
+        if index.model != model || index.dimensions != dimensions {
+            // Model change → one-shot full rebuild.
+            index = ToolEmbeddingIndex {
+                model: model.clone(),
+                dimensions,
+                entries: Vec::new(),
+            };
         }
-        let vector = engine.embed(&text).map_err(|error| format!("{error}"))?;
-        index.upsert(&entry.namespaced, hash, embedding_quant::quantize(&vector));
-        embedded += 1;
+        let mut embedded = 0usize;
+        for entry in catalog {
+            let text = tool_text(entry, keys);
+            let hash = text_hash(&text);
+            let current = index
+                .entries
+                .iter()
+                .any(|existing| existing.handle == entry.namespaced && existing.text_hash == hash);
+            if current {
+                continue;
+            }
+            let vector = engine.embed(&text).map_err(|error| format!("{error}"))?;
+            index.upsert(&entry.namespaced, hash, embedding_quant::quantize(&vector));
+            embedded += 1;
+        }
+        index.save()?;
+        tracing::info!(
+            "tool-embedding warm-up: {} vector(s) total, {} embedded this pass",
+            index.entries.len(),
+            embedded
+        );
+        Ok(index)
     }
-    index.save()?;
-    tracing::info!(
-        "tool-embedding warm-up: {} vector(s) total, {} embedded this pass",
-        index.entries.len(),
-        embedded
-    );
-    Ok(index)
 }
 
 /// Full manual rebuild (`ctx_tools {"action":"reindex"}`): blocking, errors
@@ -318,25 +354,35 @@ pub fn sem_context(
     catalog: &[CatalogEntry],
     keys: &SearchKeys,
 ) -> Option<HashMap<String, QuantizedVector>> {
-    let index = snapshot()?;
-    let model = crate::core::embeddings::resolved_model_id();
-    if index.model != model {
+    #[cfg(not(feature = "embeddings"))]
+    {
+        let _ = (catalog, keys);
         return None;
     }
-    let texts = catalog_texts(catalog, keys);
-    let mut vectors = HashMap::new();
-    for entry in catalog {
-        let Some(hash) = texts.get(&entry.namespaced).map(|text| text_hash(text)) else {
-            continue;
-        };
-        let Some(vector) = index.entries.iter().find(|existing| {
-            existing.handle == entry.namespaced && existing.text_hash == hash
-        }) else {
-            return None; // not fully covered
-        };
-        vectors.insert(entry.namespaced.clone(), vector.quant.clone());
+    #[cfg(feature = "embeddings")]
+    {
+        let index = snapshot()?;
+        let model = crate::core::embeddings::resolved_model_id();
+        if index.model != model {
+            return None;
+        }
+        let texts = catalog_texts(catalog, keys);
+        let mut vectors = HashMap::new();
+        for entry in catalog {
+            let Some(hash) = texts.get(&entry.namespaced).map(|text| text_hash(text)) else {
+                continue;
+            };
+            let Some(vector) = index
+                .entries
+                .iter()
+                .find(|existing| existing.handle == entry.namespaced && existing.text_hash == hash)
+            else {
+                return None; // not fully covered
+            };
+            vectors.insert(entry.namespaced.clone(), vector.quant.clone());
+        }
+        Some(vectors)
     }
-    Some(vectors)
 }
 
 #[cfg(test)]
@@ -403,7 +449,11 @@ mod tests {
             dimensions: 3,
             entries: Vec::new(),
         };
-        index.upsert("gitlab::create_merge_request", text_hash("t"), quant.clone());
+        index.upsert(
+            "gitlab::create_merge_request",
+            text_hash("t"),
+            quant.clone(),
+        );
         index.save().expect("save");
         let loaded = ToolEmbeddingIndex::load().expect("loaded");
         assert_eq!(loaded.model, "all-MiniLM-L6-v2");

@@ -18,7 +18,7 @@ use crate::core::embedding_quant::{self, QuantizedVector};
 
 use super::catalog::{Catalog, CatalogEntry};
 use super::config::SearchConfig;
-use super::search_keys::{name_parts, normalize, SearchKeys};
+use super::search_keys::{SearchKeys, name_parts, normalize};
 use std::collections::HashMap;
 
 /// A ranked downstream tool.
@@ -290,7 +290,14 @@ mod tests {
     #[test]
     fn ranks_relevant_tool_first() {
         let cat = sample();
-        let top = shortlist(&cat, "commit message to git", 3, &legacy_search(), &no_keys(), None);
+        let top = shortlist(
+            &cat,
+            "commit message to git",
+            3,
+            &legacy_search(),
+            &no_keys(),
+            None,
+        );
         assert!(!top.is_empty());
         assert_eq!(top[0].entry.namespaced, "git::commit");
         assert!(top.len() <= 3);
@@ -299,8 +306,22 @@ mod tests {
     #[test]
     fn is_deterministic_across_runs() {
         let cat = sample();
-        let a = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys(), None);
-        let b = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys(), None);
+        let a = shortlist(
+            &cat,
+            "read file from disk",
+            4,
+            &legacy_search(),
+            &no_keys(),
+            None,
+        );
+        let b = shortlist(
+            &cat,
+            "read file from disk",
+            4,
+            &legacy_search(),
+            &no_keys(),
+            None,
+        );
         let ha: Vec<&str> = a.iter().map(|s| s.entry.namespaced.as_str()).collect();
         let hb: Vec<&str> = b.iter().map(|s| s.entry.namespaced.as_str()).collect();
         assert_eq!(ha, hb);
@@ -431,7 +452,14 @@ mod tests {
             weight: 8.0,
             min_cos: 0.35,
         };
-        let top = shortlist(&cat, "merge please", 2, &v2_search(), &no_keys(), Some(&sem));
+        let top = shortlist(
+            &cat,
+            "merge please",
+            2,
+            &v2_search(),
+            &no_keys(),
+            Some(&sem),
+        );
         assert_eq!(top[0].entry.namespaced, "gitlab::create_merge_request");
         assert!((top[0].sem_bonus - 8.0).abs() < 0.01);
         // Below the cos floor the bonus stays zero.

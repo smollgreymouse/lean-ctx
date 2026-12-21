@@ -209,8 +209,7 @@ pub fn run_with_progress(
         }
         "reindex" => {
             let cat = rt.block_on(mcp_catalog::catalog::get(&gateway));
-            let keys =
-                mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
+            let keys = mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
             mcp_catalog::tool_embeddings::reindex(&cat.entries, &keys)
         }
         "status" => status_text(&gateway, &rt),
@@ -224,10 +223,7 @@ pub fn run_with_progress(
 /// `status`: effective search settings, profile, key validation and trail
 /// state — the post-`harr leanctx apply` control the ritual relies on
 /// (`config validate` cannot see the new section).
-fn status_text(
-    gateway: &mcp_catalog::config::GatewayConfig,
-    rt: &Rt,
-) -> Result<String, String> {
+fn status_text(gateway: &mcp_catalog::config::GatewayConfig, rt: &Rt) -> Result<String, String> {
     let search = &gateway.search;
     let cat = rt.block_on(mcp_catalog::catalog::get(gateway));
     let keys = mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
@@ -250,7 +246,9 @@ fn status_text(
     ));
     out.push_str(&format!(
         "\nprofile: {}",
-        mcp_catalog::search_trail::current_profile().as_deref().unwrap_or("(none)")
+        mcp_catalog::search_trail::current_profile()
+            .as_deref()
+            .unwrap_or("(none)")
     ));
     out.push_str(&format!(
         "\ncatalog: {} tool(s) across {} server(s), {} fetch error(s)",
@@ -304,23 +302,25 @@ fn check_run(
     gateway: &mcp_catalog::config::GatewayConfig,
     rt: &Rt,
 ) -> Result<String, String> {
-    let cases = args
-        .get("cases")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "check requires 'cases': [{\"query\": \"...\", \"expect\": \"server::tool\"}]".to_string())?
-        .iter()
-        .map(|case| {
-            let query = case
-                .get("query")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "each case needs a string 'query'".to_string())?;
-            let expect = case
-                .get("expect")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "each case needs a string 'expect' (server::tool)".to_string())?;
-            Ok((query.to_string(), expect.to_string()))
-        })
-        .collect::<Result<Vec<(String, String)>, String>>()?;
+    let cases =
+        args.get("cases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                "check requires 'cases': [{\"query\": \"...\", \"expect\": \"server::tool\"}]"
+                    .to_string()
+            })?
+            .iter()
+            .map(|case| {
+                let query = case
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "each case needs a string 'query'".to_string())?;
+                let expect = case.get("expect").and_then(Value::as_str).ok_or_else(|| {
+                    "each case needs a string 'expect' (server::tool)".to_string()
+                })?;
+                Ok((query.to_string(), expect.to_string()))
+            })
+            .collect::<Result<Vec<(String, String)>, String>>()?;
     if cases.is_empty() {
         return Err("check: 'cases' is empty".to_string());
     }
@@ -372,11 +372,12 @@ fn check_run(
 
     let cat = rt.block_on(mcp_catalog::catalog::get(gateway));
     let keys = mcp_catalog::search_keys::SearchKeys::build(&entries, &cat);
-    let compare = args.get("compare").and_then(Value::as_bool).unwrap_or(false);
+    let compare = args
+        .get("compare")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let run_one = |search: &mcp_catalog::SearchConfig,
-                   query: &str|
-     -> Vec<(String, f64)> {
+    let run_one = |search: &mcp_catalog::SearchConfig, query: &str| -> Vec<(String, f64)> {
         mcp_catalog::router::shortlist(&cat, query, gateway.effective_top_n(), search, &keys, None)
             .into_iter()
             .map(|tool| (tool.entry.namespaced.clone(), tool.score))
@@ -400,14 +401,17 @@ fn check_run(
             .iter()
             .position(|(handle, _)| handle == expect)
             .map(|index| index + 1);
-        let first = scored.first().map(|(handle, _)| handle.as_str()).unwrap_or("-");
+        let first = scored
+            .first()
+            .map(|(handle, _)| handle.as_str())
+            .unwrap_or("-");
         let ok = position == Some(1);
         if ok {
             hit1 += 1;
         }
-        if position.is_some() {
+        if let Some(position) = position {
             hitn += 1;
-            mrr_sum += 1.0 / position.unwrap() as f64;
+            mrr_sum += 1.0 / position as f64;
         }
         out.push_str(&format!(
             "\n{}. {} {} pos={} first={first} shown={}",
@@ -434,7 +438,10 @@ fn check_run(
             {
                 legacy_better += 1;
             }
-            out.push_str(&format!(" [legacy pos={}]", legacy_pos.map_or("-".to_string(), |p| p.to_string())));
+            out.push_str(&format!(
+                " [legacy pos={}]",
+                legacy_pos.map_or("-".to_string(), |p| p.to_string())
+            ));
         }
     }
     let total = cases.len();
