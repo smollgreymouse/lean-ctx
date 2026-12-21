@@ -757,8 +757,8 @@ static SHARED_ENGINE: Mutex<Option<&'static EmbeddingEngine>> = Mutex::new(None)
 /// early failure (e.g. ONNX Runtime 1.21 present while the binary needs ≥
 /// 1.24, runtime installed afterwards) poisoned every later call, and
 /// `embeddings status` kept reporting the model as "present" (live case
-/// 2026-12-20). The failure is now retried after
-/// [`LOAD_RETRY_COOLDOWN_SECS`].
+/// 2026-12-20). The failure is now retried after the retry cooldown
+/// (`LOAD_RETRY_COOLDOWN_SECS`).
 #[cfg(feature = "embeddings")]
 static SHARED_ENGINE_FAILURE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
 
@@ -789,8 +789,8 @@ pub fn shared_engine() -> Option<&'static EmbeddingEngine> {
 }
 
 /// Global singleton embedding engine with the load error preserved for callers
-/// that can surface diagnostics to users. A failed load is retried after
-/// [`LOAD_RETRY_COOLDOWN_SECS`] instead of being cached forever.
+/// that can surface diagnostics to users. A failed load is retried after the
+/// retry cooldown instead of being cached forever.
 #[cfg(feature = "embeddings")]
 pub fn shared_engine_result() -> anyhow::Result<&'static EmbeddingEngine> {
     if let Ok(guard) = SHARED_ENGINE.lock()
@@ -844,7 +844,7 @@ pub fn shared_engine_result() -> anyhow::Result<&'static EmbeddingEngine> {
 /// real cause instead of a generic "model not available".
 #[cfg(feature = "embeddings")]
 pub fn shared_engine_failure() -> Option<String> {
-    let engine_loaded = SHARED_ENGINE.lock().ok().is_some_and(|g| g.is_some());
+    let engine_loaded = SHARED_ENGINE.lock().is_ok_and(|g| g.is_some());
     if engine_loaded {
         return None;
     }

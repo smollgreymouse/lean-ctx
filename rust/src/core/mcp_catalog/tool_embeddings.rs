@@ -100,7 +100,7 @@ pub fn text_hash(text: &str) -> String {
 }
 
 /// The text embedded for one tool: name parts, server, description (cut at a
-/// word boundary within [`MAX_TEXT_CHARS`]), then the keys — they always fit.
+/// word boundary within `MAX_TEXT_CHARS`), then the keys — they always fit.
 pub fn tool_text(entry: &CatalogEntry, keys: &SearchKeys) -> String {
     let mut parts: Vec<String> = super::search_keys::name_parts(&entry.tool);
     parts.push(entry.server.clone());

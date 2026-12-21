@@ -651,7 +651,7 @@ Parameters: `action`, `query`, `top_k`
 
 Gateway to downstream MCP servers — unlimited external tools at ~constant context cost.
 actions: find (query → top-N relevant tools) | call (proxy a server::tool) |
-list (servers+counts) | refresh.
+list (servers+counts) | refresh | stats (trail stats) | status | check (ranker probes).
 WORKFLOW: find to discover, then call the chosen server::tool.
 ANTIPATTERN: not for built-in tools — use those directly.
 
