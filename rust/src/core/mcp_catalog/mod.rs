@@ -24,21 +24,36 @@ pub(crate) mod oauth;
 pub mod pool;
 pub mod postprocess;
 pub mod router;
+pub mod search_keys;
+pub mod search_stats;
+pub mod search_trail;
+pub mod tool_embeddings;
 
 pub use catalog::Catalog;
 pub use config::{
-    GatewayConfig, GatewayServer, ResolvedTransport, SecretMementoRef, TransportKind,
+    GatewayConfig, GatewayServer, ResolvedTransport, SearchConfig, SecretMementoRef, TransportKind,
     server_allowed_in_scope,
 };
 pub use memento::SecretMementoStore;
 pub use router::ScoredTool;
+pub use search_trail::CallAttribution;
 
 use serde_json::{Map, Value};
+
+use std::collections::HashMap;
+
+use crate::core::embedding_quant::QuantizedVector;
 
 /// Outcome of a `find` query: the ranked shortlist plus catalog context.
 pub struct FindOutcome {
     pub query: String,
     pub scored: Vec<ScoredTool>,
+    /// Ranking mode used: `"legacy"` or `"lexical+keys"` (semantic joins in
+    /// PR-C). Recorded in the trail.
+    pub mode: &'static str,
+    /// Candidate window for trail/`stats` (plan: depth 30, so the "cut off
+    /// below top_n" miss class stays measurable after a mode flip).
+    pub deep: Vec<ScoredTool>,
     pub errors: Vec<String>,
     pub catalog_size: usize,
     pub server_count: usize,
@@ -47,13 +62,65 @@ pub struct FindOutcome {
 /// Rank the downstream catalog against `query` and return the top-N shortlist.
 pub async fn find(cfg: &GatewayConfig, query: &str) -> FindOutcome {
     let cat = catalog::get(cfg).await;
-    let scored = router::shortlist(&cat, query, cfg.effective_top_n());
+    let keys = search_keys::SearchKeys::build(&cfg.search_keys, &cat);
+    // PR-C: kick the one-shot warm-up thread when semantics are enabled; the
+    // bonus below only applies once the store is ready and fully covered.
+    let mut query_embedding: Option<Vec<f32>> = None;
+    let mut sem_vectors: Option<HashMap<String, QuantizedVector>> = None;
+    let mut sem_weight = 0.0f64;
+    if !cfg.search.legacy && cfg.search.semantic_enabled() {
+        tool_embeddings::ensure_warm(&cat.entries, &keys);
+        // No-embeddings builds compile the semantic layer out entirely.
+        #[cfg(feature = "embeddings")]
+        {
+            if let Some(engine) = crate::core::embeddings::try_shared_engine()
+                && let Ok(embedding) = engine.embed_query(query)
+                && let Some(vectors) = tool_embeddings::sem_context(&cat.entries, &keys)
+            {
+                query_embedding = Some(embedding);
+                sem_vectors = Some(vectors);
+                sem_weight = cfg.search.semantic_weight;
+            }
+        }
+    }
+    let sem = query_embedding
+        .as_ref()
+        .zip(sem_vectors.as_ref())
+        .map(|(query_vec, vectors)| router::SemBonus {
+            vectors,
+            query: query_vec,
+            weight: sem_weight,
+            min_cos: cfg.search.semantic_min_cos,
+        });
+    let mode = if cfg.search.legacy {
+        "legacy"
+    } else {
+        match (sem.as_ref(), tool_embeddings::state_tag()) {
+            (Some(_), _) => "+semantic",
+            (_, "warming" | "cold") => "warming",
+            (_, "ready") => "stale", // enabled but coverage < 100%
+            _ => "lexical+keys",
+        }
+    };
+    let scored = router::shortlist(
+        &cat,
+        query,
+        cfg.effective_top_n(),
+        &cfg.search,
+        &keys,
+        sem.as_ref(),
+    );
+    // Deep window for the trail: a second pass at depth 30 (own BM25 build;
+    // the catalog is small) so miss classes are comparable across mode flips.
+    let deep = router::shortlist(&cat, query, 30, &cfg.search, &keys, sem.as_ref());
     FindOutcome {
         query: query.to_string(),
         catalog_size: cat.entries.len(),
         server_count: cat.server_names().len(),
         errors: cat.errors.clone(),
         scored,
+        mode,
+        deep,
     }
 }
 
@@ -68,16 +135,18 @@ pub async fn proxy(
     arguments: Map<String, Value>,
     project_root: &str,
 ) -> Result<String, String> {
-    proxy_with_progress(cfg, handle, arguments, project_root, None).await
+    proxy_with_progress(cfg, handle, arguments, project_root, None, None).await
 }
 
-/// Proxy a server::tool call and optionally forward downstream MCP progress.
+/// Proxy a `server::tool` call and optionally forward downstream MCP progress.
+#[allow(clippy::too_many_arguments)]
 pub async fn proxy_with_progress(
     cfg: &GatewayConfig,
     handle: &str,
     arguments: Map<String, Value>,
     project_root: &str,
     progress: Option<client::ProgressCallback>,
+    attribution: Option<&CallAttribution>,
 ) -> Result<String, String> {
     let (server_name, tool) = catalog::split_namespaced(handle)
         .ok_or_else(|| format!("invalid tool handle `{handle}` (expected `server::tool`)"))?;
@@ -89,10 +158,24 @@ pub async fn proxy_with_progress(
     let timeout = std::time::Duration::from_secs(cfg.call_timeout_secs.max(1));
     let call =
         client::proxy_call_with_progress(&resolved, tool, arguments, timeout, progress).await;
-    // Per-addon usage metering (P5): attribute every proxied call to its server +
-    // tool. A transport failure or a downstream `is_error` counts as an error.
-    // Side-channel only — never touches the returned text (output determinism).
-    let _ok = matches!(&call, Ok(r) if !r.is_error.unwrap_or(false));
+    // Tool-search trail (PR-B, replacing the P5 stub): attribute every
+    // proxied call to its handle + outcome. A transport failure or a
+    // downstream `is_error` counts as an error. Side-channel only — never
+    // touches the returned text (output determinism).
+    match &call {
+        Ok(result) => {
+            let downstream_error = result.is_error.unwrap_or(false);
+            search_trail::record_call(
+                attribution,
+                handle,
+                !downstream_error,
+                downstream_error.then_some("downstream"),
+            );
+        }
+        Err(_) => {
+            search_trail::record_call(attribution, handle, false, Some("transport"));
+        }
+    }
     let result = call?;
     // Downstream output is untrusted content (#866): redact secrets + audit it
     // before it enters the model context.
@@ -211,10 +294,16 @@ mod tests {
                     workspace_required: true,
                 },
                 score: 3.2,
+                name_bonus: 0.0,
+                key_bonus: 0.0,
+                sem_bonus: 0.0,
+                matched_key: None,
             }],
             errors: vec![],
             catalog_size: 24,
             server_count: 3,
+            mode: "legacy",
+            deep: Vec::new(),
         }
     }
 

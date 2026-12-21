@@ -383,6 +383,10 @@ pub struct ToolContext {
     /// running and holds its thread until its own cap expires. Tools that block
     /// should consult this and return promptly when it fires.
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// Per-call attribution snapshot for the tool-search trail (PR-B),
+    /// sourced from the same fields metering uses. Plain data — synchronous
+    /// handlers never take tokio locks to read it.
+    pub call_attribution: Option<crate::core::mcp_catalog::CallAttribution>,
 }
 
 impl Default for ToolContext {
@@ -414,6 +418,7 @@ impl Default for ToolContext {
             bm25_cache: None,
             progress_sender: None,
             cancel: None,
+            call_attribution: None,
         }
     }
 }
