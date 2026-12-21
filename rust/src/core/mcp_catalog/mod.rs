@@ -18,6 +18,7 @@ pub mod client;
 pub mod config;
 pub mod memento;
 pub mod search_keys;
+pub mod search_stats;
 pub mod search_trail;
 /// Browser OAuth for HTTP servers (#1391); needs the reqwest client that ships
 /// with `http-server`.

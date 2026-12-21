@@ -203,10 +203,241 @@ pub fn run_with_progress(
                 attribution,
             ))
         }
+        "stats" => {
+            let since = args.get("since").and_then(Value::as_str);
+            Ok(mcp_catalog::search_stats::stats_report(since))
+        }
+        "status" => status_text(&gateway, &rt),
+        "check" => check_run(args, &gateway, &rt),
         other => Err(format!(
-            "invalid action '{other}' (use: find, call, list, refresh)"
+            "invalid action '{other}' (use: find, call, list, refresh, stats, status, check)"
         )),
     }
+}
+
+/// `status`: effective search settings, profile, key validation and trail
+/// state — the post-`harr leanctx apply` control the ritual relies on
+/// (`config validate` cannot see the new section).
+fn status_text(
+    gateway: &mcp_catalog::config::GatewayConfig,
+    rt: &Rt,
+) -> Result<String, String> {
+    let search = &gateway.search;
+    let cat = rt.block_on(mcp_catalog::catalog::get(gateway));
+    let keys = mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "tool-search status: ranker={} bonuses(name={}, key={}) min_relative_score={} semantic={} (weight {}, min cos {}) trail_query={} trail_max_lines={}",
+        if search.legacy {
+            "legacy (unified.13 verbatim)"
+        } else {
+            "lexical+keys"
+        },
+        search.name_part_bonus,
+        search.key_phrase_bonus,
+        search.min_relative_score,
+        search.semantic,
+        search.semantic_weight,
+        search.semantic_min_cos,
+        search.trail_query,
+        search.trail_max_lines,
+    ));
+    out.push_str(&format!(
+        "\nprofile: {}",
+        mcp_catalog::search_trail::current_profile().as_deref().unwrap_or("(none)")
+    ));
+    out.push_str(&format!(
+        "\ncatalog: {} tool(s) across {} server(s), {} fetch error(s)",
+        cat.entries.len(),
+        cat.server_names().len(),
+        cat.errors.len(),
+    ));
+    out.push_str(&format!(
+        "\nkeys: {} handle(s) loaded, {} orphan(s) ignored, {} rejection(s){}",
+        keys.loaded_handles(),
+        keys.orphans.len(),
+        keys.rejected.len(),
+        if search.legacy {
+            " — INACTIVE while legacy ranking is on"
+        } else {
+            ""
+        },
+    ));
+    for reason in keys.rejected.iter().take(5) {
+        out.push_str(&format!("\n  rejected: {reason}"));
+    }
+    for orphan in keys.orphans.iter().take(5) {
+        out.push_str(&format!("\n  orphan: {orphan}"));
+    }
+    if let Some(path) = mcp_catalog::search_trail::trail_path() {
+        let (lines, bytes) = std::fs::read_to_string(&path)
+            .map(|content| (content.lines().count(), content.len()))
+            .unwrap_or((0, 0));
+        out.push_str(&format!(
+            "\ntrail: {} ({} line(s), {} byte(s))",
+            path.display(),
+            lines,
+            bytes,
+        ));
+    } else {
+        out.push_str("\ntrail: <state_dir unavailable>");
+    }
+    Ok(out)
+}
+
+/// `check`: run probe cases (query → expected handle) against the live
+/// catalog with trial keys/settings; `compare: true` also runs the legacy
+/// ranker for an A/B delta in the same call. A key is accepted only when the
+/// expected tool lands first.
+fn check_run(
+    args: &Map<String, Value>,
+    gateway: &mcp_catalog::config::GatewayConfig,
+    rt: &Rt,
+) -> Result<String, String> {
+    let cases = args
+        .get("cases")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "check requires 'cases': [{\"query\": \"...\", \"expect\": \"server::tool\"}]".to_string())?
+        .iter()
+        .map(|case| {
+            let query = case
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "each case needs a string 'query'".to_string())?;
+            let expect = case
+                .get("expect")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "each case needs a string 'expect' (server::tool)".to_string())?;
+            Ok((query.to_string(), expect.to_string()))
+        })
+        .collect::<Result<Vec<(String, String)>, String>>()?;
+    if cases.is_empty() {
+        return Err("check: 'cases' is empty".to_string());
+    }
+
+    // Trial keys override same-handle entries from the config.
+    let mut entries = gateway.search_keys.clone();
+    if let Some(Value::Object(provided)) = args.get("keys") {
+        for (handle, keys) in provided {
+            let keys: Vec<String> = keys
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            entries.retain(|entry| &entry.handle != handle);
+            entries.push(mcp_catalog::config::SearchKeysEntry {
+                handle: handle.clone(),
+                keys,
+            });
+        }
+    }
+    let mut search = gateway.search.clone();
+    if let Some(Value::Object(settings)) = args.get("settings") {
+        if let Some(value) = settings.get("legacy").and_then(Value::as_bool) {
+            search.legacy = value;
+        }
+        if let Some(value) = settings.get("key_phrase_bonus").and_then(Value::as_f64) {
+            search.key_phrase_bonus = value;
+        }
+        if let Some(value) = settings.get("name_part_bonus").and_then(Value::as_f64) {
+            search.name_part_bonus = value;
+        }
+        if let Some(value) = settings.get("min_relative_score").and_then(Value::as_f64) {
+            search.min_relative_score = value;
+        }
+        if let Some(value) = settings.get("semantic_weight").and_then(Value::as_f64) {
+            search.semantic_weight = value;
+        }
+        if let Some(value) = settings.get("semantic_min_cos").and_then(Value::as_f64) {
+            search.semantic_min_cos = value;
+        }
+        if let Some(value) = settings.get("semantic").and_then(Value::as_str) {
+            search.semantic = value.to_string();
+        }
+    }
+
+    let cat = rt.block_on(mcp_catalog::catalog::get(gateway));
+    let keys = mcp_catalog::search_keys::SearchKeys::build(&entries, &cat);
+    let compare = args.get("compare").and_then(Value::as_bool).unwrap_or(false);
+
+    let run_one = |search: &mcp_catalog::SearchConfig,
+                   query: &str|
+     -> Vec<(String, f64)> {
+        mcp_catalog::router::shortlist(&cat, query, gateway.effective_top_n(), search, &keys)
+            .into_iter()
+            .map(|tool| (tool.entry.namespaced.clone(), tool.score))
+            .collect()
+    };
+
+    let mut out = format!(
+        "check: catalog={} tool(s), servers={}, trials={}{}",
+        cat.entries.len(),
+        cat.server_names().len(),
+        cases.len(),
+        if compare { " + legacy compare" } else { "" },
+    );
+    let mut hit1 = 0usize;
+    let mut hitn = 0usize;
+    let mut mrr_sum = 0.0;
+    let mut legacy_better = 0usize;
+    for (index, (query, expect)) in cases.iter().enumerate() {
+        let scored = run_one(&search, query);
+        let position = scored
+            .iter()
+            .position(|(handle, _)| handle == expect)
+            .map(|index| index + 1);
+        let first = scored.first().map(|(handle, _)| handle.as_str()).unwrap_or("-");
+        let ok = position == Some(1);
+        if ok {
+            hit1 += 1;
+        }
+        if position.is_some() {
+            hitn += 1;
+            mrr_sum += 1.0 / position.unwrap() as f64;
+        }
+        out.push_str(&format!(
+            "\n{}. {} {} pos={} first={first} shown={}",
+            index + 1,
+            if ok { "ok " } else { "miss" },
+            query,
+            position.map_or("-".to_string(), |p| p.to_string()),
+            scored.len()
+        ));
+        if compare {
+            let legacy = run_one(
+                &mcp_catalog::SearchConfig {
+                    legacy: true,
+                    ..search.clone()
+                },
+                query,
+            );
+            let legacy_pos = legacy
+                .iter()
+                .position(|(handle, _)| handle == expect)
+                .map(|index| index + 1);
+            if let (Some(new), Some(old)) = (position, legacy_pos)
+                && new > old
+            {
+                legacy_better += 1;
+            }
+            out.push_str(&format!(" [legacy pos={}]", legacy_pos.map_or("-".to_string(), |p| p.to_string())));
+        }
+    }
+    let total = cases.len();
+    out.push_str(&format!(
+        "\nsummary: hit@1={hit1}/{total} hit@n={hitn}/{total} mrr={:.3}{}",
+        mrr_sum / total as f64,
+        if compare {
+            format!(" v2_worse_than_legacy_on={legacy_better}")
+        } else {
+            String::new()
+        }
+    ));
+    Ok(out)
 }
 
 #[cfg(test)]

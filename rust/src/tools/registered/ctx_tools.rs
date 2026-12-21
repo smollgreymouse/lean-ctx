@@ -20,17 +20,17 @@ impl McpTool for CtxToolsTool {
             "ctx_tools",
             "Gateway to downstream MCP servers — unlimited external tools at ~constant context cost.\n\
              actions: find (query → top-N relevant tools) | call (proxy a server::tool) |\n\
-             list (servers+counts) | refresh.\n\
+             list (servers+counts) | refresh | stats (trail stats) | status | check (ranker probes).\n\
              WORKFLOW: find to discover, then call the chosen server::tool.\n\
              ANTIPATTERN: not for built-in tools — use those directly.",
             json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["find", "call", "list", "refresh"],
-                        "description": "find|call|list|refresh"
-                    },
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["find", "call", "list", "refresh", "stats", "status", "check"],
+                    "description": "find|call|list|refresh | stats (trail miss classes + T1-T3) | status (effective search config) | check (probe cases, trial keys)"
+                },
                     "query": { "type": "string", "description": "What you want to do (for find)" },
                     "tool": { "type": "string", "description": "`server::tool` handle (for call)" },
                     "arguments": { "type": "object", "description": "Arguments for downstream tool (call)" }
