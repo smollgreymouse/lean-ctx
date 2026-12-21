@@ -65,6 +65,7 @@ pub fn run(args: &Map<String, Value>, project_root: &str) -> Result<String, Stri
         project_root,
         crate::core::authority_mode::AuthorityMode::Legacy,
         None,
+        None,
     )
 }
 
@@ -87,11 +88,13 @@ fn scoped_gateway(
 }
 
 /// Execute a ctx_tools action with optional UI-only downstream progress forwarding.
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_progress(
     args: &Map<String, Value>,
     project_root: &str,
     authority_mode: crate::core::authority_mode::AuthorityMode,
     progress: Option<mcp_catalog::client::ProgressCallback>,
+    attribution: Option<&mcp_catalog::CallAttribution>,
 ) -> Result<String, String> {
     let cfg = Config::load();
     if !cfg.gateway.enabled_effective() {
@@ -135,11 +138,35 @@ pub fn run_with_progress(
                 .unwrap_or("")
                 .to_string();
             let outcome = rt.block_on(mcp_catalog::find(&gateway, &query));
+            // Trail (PR-B): side-channel record — never affects the response.
+            let shown: Vec<(String, f64)> = outcome
+                .scored
+                .iter()
+                .map(|tool| (tool.entry.namespaced.clone(), tool.score))
+                .collect();
+            let deep: Vec<(String, f64)> = outcome
+                .deep
+                .iter()
+                .map(|tool| (tool.entry.namespaced.clone(), tool.score))
+                .collect();
+            mcp_catalog::search_trail::record_find(
+                attribution,
+                &query,
+                outcome.mode,
+                gateway.effective_top_n(),
+                outcome.catalog_size,
+                outcome.server_count,
+                outcome.errors.len(),
+                &shown,
+                &deep,
+                &gateway.search,
+            );
             Ok(mcp_catalog::render_cards(&outcome))
         }
         "list" => Ok(rt.block_on(mcp_catalog::servers_overview(&gateway))),
         "refresh" => {
             mcp_catalog::catalog::invalidate();
+            mcp_catalog::search_trail::record_refresh(attribution);
             let outcome = rt.block_on(mcp_catalog::find(&gateway, ""));
             Ok(format!(
                 "gateway catalog refreshed.\n\n{}",
@@ -173,6 +200,7 @@ pub fn run_with_progress(
                 arguments,
                 project_root,
                 progress,
+                attribution,
             ))
         }
         other => Err(format!(

@@ -71,6 +71,7 @@ impl McpTool for CtxToolsTool {
             &ctx.project_root,
             ctx.authority_mode,
             progress,
+            ctx.call_attribution.as_ref(),
         );
 
         // ProgressSender drains on the async server runtime while this handler

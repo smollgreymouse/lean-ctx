@@ -39,6 +39,7 @@ fn ctx_for(root: &std::path::Path, file: &str) -> ToolContext {
         bm25_cache: None,
         progress_sender: None,
         cancel: None,
+        call_attribution: None,
     }
 }
 

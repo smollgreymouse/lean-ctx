@@ -177,6 +177,7 @@ mod tests {
             bm25_cache: None,
             progress_sender: None,
             cancel: None,
+            call_attribution: None,
         }
     }
 

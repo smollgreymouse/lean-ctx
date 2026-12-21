@@ -276,6 +276,13 @@ impl LeanCtxServer {
                 cancel: crate::server::tool_trait::REQUEST_CT
                     .try_with(tokio_util::sync::CancellationToken::clone)
                     .ok(),
+                // PR-B: same sources metering uses (presence agent id, session
+                // id); plain Options so the sync handler takes no locks.
+                call_attribution: Some(crate::core::mcp_catalog::CallAttribution {
+                    session_id: Some(self.session.read().await.id.clone()),
+                    agent_id: self.presence_agent_id.read().await.clone(),
+                    profile: crate::core::mcp_catalog::search_trail::current_profile(),
+                }),
             };
             // Run the (synchronous) handler on the dedicated blocking pool under
             // a watchdog deadline (#271). `block_in_place` would pin one of the

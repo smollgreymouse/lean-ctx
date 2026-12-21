@@ -59,6 +59,7 @@ async fn repo_param_resolves_against_repo_root_no_cache_collision() {
         bm25_cache: None,
         progress_sender: None,
         cancel: None,
+        call_attribution: None,
     };
 
     let args_a = json!({ "repo": alias_a, "path": "shared.rs", "mode": "full" })
@@ -127,6 +128,7 @@ async fn repo_param_unknown_alias_errors_with_known_aliases() {
         bm25_cache: None,
         progress_sender: None,
         cancel: None,
+        call_attribution: None,
     };
 
     let args = json!({ "repo": "this-alias-does-not-exist", "path": "x.rs", "mode": "full" })

@@ -17,6 +17,8 @@ pub mod catalog;
 pub mod client;
 pub mod config;
 pub mod memento;
+pub mod search_keys;
+pub mod search_trail;
 /// Browser OAuth for HTTP servers (#1391); needs the reqwest client that ships
 /// with `http-server`.
 #[cfg(feature = "http-server")]
@@ -28,10 +30,11 @@ pub mod router;
 pub use catalog::Catalog;
 pub use config::{
     GatewayConfig, GatewayServer, ResolvedTransport, SecretMementoRef, TransportKind,
-    server_allowed_in_scope,
+    server_allowed_in_scope, SearchConfig,
 };
 pub use memento::SecretMementoStore;
 pub use router::ScoredTool;
+pub use search_trail::CallAttribution;
 
 use serde_json::{Map, Value};
 
@@ -39,6 +42,12 @@ use serde_json::{Map, Value};
 pub struct FindOutcome {
     pub query: String,
     pub scored: Vec<ScoredTool>,
+    /// Ranking mode used: `"legacy"` or `"lexical+keys"` (semantic joins in
+    /// PR-C). Recorded in the trail.
+    pub mode: &'static str,
+    /// Candidate window for trail/`stats` (plan: depth 30, so the "cut off
+    /// below top_n" miss class stays measurable after a mode flip).
+    pub deep: Vec<ScoredTool>,
     pub errors: Vec<String>,
     pub catalog_size: usize,
     pub server_count: usize,
@@ -47,13 +56,20 @@ pub struct FindOutcome {
 /// Rank the downstream catalog against `query` and return the top-N shortlist.
 pub async fn find(cfg: &GatewayConfig, query: &str) -> FindOutcome {
     let cat = catalog::get(cfg).await;
-    let scored = router::shortlist(&cat, query, cfg.effective_top_n());
+    let keys = search_keys::SearchKeys::build(&cfg.search_keys, &cat);
+    let mode = if cfg.search.legacy { "legacy" } else { "lexical+keys" };
+    let scored = router::shortlist(&cat, query, cfg.effective_top_n(), &cfg.search, &keys);
+    // Deep window for the trail: a second pass at depth 30 (own BM25 build;
+    // the catalog is small) so miss classes are comparable across mode flips.
+    let deep = router::shortlist(&cat, query, 30, &cfg.search, &keys);
     FindOutcome {
         query: query.to_string(),
         catalog_size: cat.entries.len(),
         server_count: cat.server_names().len(),
         errors: cat.errors.clone(),
         scored,
+        mode,
+        deep,
     }
 }
 
@@ -68,16 +84,18 @@ pub async fn proxy(
     arguments: Map<String, Value>,
     project_root: &str,
 ) -> Result<String, String> {
-    proxy_with_progress(cfg, handle, arguments, project_root, None).await
+    proxy_with_progress(cfg, handle, arguments, project_root, None, None).await
 }
 
-/// Proxy a server::tool call and optionally forward downstream MCP progress.
+/// Proxy a `server::tool` call and optionally forward downstream MCP progress.
+#[allow(clippy::too_many_arguments)]
 pub async fn proxy_with_progress(
     cfg: &GatewayConfig,
     handle: &str,
     arguments: Map<String, Value>,
     project_root: &str,
     progress: Option<client::ProgressCallback>,
+    attribution: Option<&CallAttribution>,
 ) -> Result<String, String> {
     let (server_name, tool) = catalog::split_namespaced(handle)
         .ok_or_else(|| format!("invalid tool handle `{handle}` (expected `server::tool`)"))?;
@@ -89,10 +107,24 @@ pub async fn proxy_with_progress(
     let timeout = std::time::Duration::from_secs(cfg.call_timeout_secs.max(1));
     let call =
         client::proxy_call_with_progress(&resolved, tool, arguments, timeout, progress).await;
-    // Per-addon usage metering (P5): attribute every proxied call to its server +
-    // tool. A transport failure or a downstream `is_error` counts as an error.
-    // Side-channel only — never touches the returned text (output determinism).
-    let _ok = matches!(&call, Ok(r) if !r.is_error.unwrap_or(false));
+    // Tool-search trail (PR-B, replacing the P5 stub): attribute every
+    // proxied call to its handle + outcome. A transport failure or a
+    // downstream `is_error` counts as an error. Side-channel only — never
+    // touches the returned text (output determinism).
+    match &call {
+        Ok(result) => {
+            let downstream_error = result.is_error.unwrap_or(false);
+            search_trail::record_call(
+                attribution,
+                handle,
+                !downstream_error,
+                downstream_error.then_some("downstream"),
+            );
+        }
+        Err(_) => {
+            search_trail::record_call(attribution, handle, false, Some("transport"));
+        }
+    }
     let result = call?;
     // Downstream output is untrusted content (#866): redact secrets + audit it
     // before it enters the model context.
@@ -211,10 +243,15 @@ mod tests {
                     workspace_required: true,
                 },
                 score: 3.2,
+                name_bonus: 0.0,
+                key_bonus: 0.0,
+                matched_key: None,
             }],
             errors: vec![],
             catalog_size: 24,
             server_count: 3,
+            mode: "legacy",
+            deep: Vec::new(),
         }
     }
 
