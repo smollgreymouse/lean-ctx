@@ -20,6 +20,7 @@ pub mod memento;
 pub mod search_keys;
 pub mod search_stats;
 pub mod search_trail;
+pub mod tool_embeddings;
 /// Browser OAuth for HTTP servers (#1391); needs the reqwest client that ships
 /// with `http-server`.
 #[cfg(feature = "http-server")]
@@ -38,6 +39,10 @@ pub use router::ScoredTool;
 pub use search_trail::CallAttribution;
 
 use serde_json::{Map, Value};
+
+use std::collections::HashMap;
+
+use crate::core::embedding_quant::QuantizedVector;
 
 /// Outcome of a `find` query: the ranked shortlist plus catalog context.
 pub struct FindOutcome {
@@ -58,11 +63,46 @@ pub struct FindOutcome {
 pub async fn find(cfg: &GatewayConfig, query: &str) -> FindOutcome {
     let cat = catalog::get(cfg).await;
     let keys = search_keys::SearchKeys::build(&cfg.search_keys, &cat);
-    let mode = if cfg.search.legacy { "legacy" } else { "lexical+keys" };
-    let scored = router::shortlist(&cat, query, cfg.effective_top_n(), &cfg.search, &keys);
+    // PR-C: kick the one-shot warm-up thread when semantics are enabled; the
+    // bonus below only applies once the store is ready and fully covered.
+    let mut query_embedding: Option<Vec<f32>> = None;
+    let mut sem_vectors: Option<HashMap<String, QuantizedVector>> = None;
+    let mut sem_weight = 0.0f64;
+    if !cfg.search.legacy && cfg.search.semantic_enabled() {
+        tool_embeddings::ensure_warm(&cat.entries, &keys);
+        if let Some(engine) = crate::core::embeddings::try_shared_engine()
+            && let Ok(embedding) = engine.embed_query(query)
+            && let Some(vectors) = tool_embeddings::sem_context(&cat.entries, &keys)
+        {
+            query_embedding = Some(embedding);
+            sem_vectors = Some(vectors);
+            sem_weight = cfg.search.semantic_weight;
+        }
+    }
+    let sem = query_embedding
+        .as_ref()
+        .zip(sem_vectors.as_ref())
+        .map(|(query_vec, vectors)| router::SemBonus {
+            vectors,
+            query: query_vec,
+            weight: sem_weight,
+            min_cos: cfg.search.semantic_min_cos,
+        });
+    let mode = if cfg.search.legacy {
+        "legacy"
+    } else {
+        match (sem.as_ref(), tool_embeddings::state_tag()) {
+            (Some(_), _) => "+semantic",
+            (_, "warming") | (_, "cold") => "warming",
+            (_, "ready") => "stale", // enabled but coverage < 100%
+            _ => "lexical+keys",
+        }
+    };
+    let scored =
+        router::shortlist(&cat, query, cfg.effective_top_n(), &cfg.search, &keys, sem.as_ref());
     // Deep window for the trail: a second pass at depth 30 (own BM25 build;
     // the catalog is small) so miss classes are comparable across mode flips.
-    let deep = router::shortlist(&cat, query, 30, &cfg.search, &keys);
+    let deep = router::shortlist(&cat, query, 30, &cfg.search, &keys, sem.as_ref());
     FindOutcome {
         query: query.to_string(),
         catalog_size: cat.entries.len(),
@@ -246,6 +286,7 @@ mod tests {
                 score: 3.2,
                 name_bonus: 0.0,
                 key_bonus: 0.0,
+                sem_bonus: 0.0,
                 matched_key: None,
             }],
             errors: vec![],

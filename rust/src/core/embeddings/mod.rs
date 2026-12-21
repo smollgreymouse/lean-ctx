@@ -777,6 +777,12 @@ static SHARED_ENGINE_LOAD_GATE: Mutex<()> = Mutex::new(());
 /// Returns None if the embeddings feature is disabled or the model fails to load.
 /// NOTE: This function BLOCKS on first call while loading the ONNX model.
 /// For non-blocking access, use `try_shared_engine()` instead.
+/// Model identity for side-car stores: a name change triggers a rebuild.
+#[cfg(feature = "embeddings")]
+pub fn resolved_model_id() -> String {
+    model_registry::resolve_model().config().name
+}
+
 #[cfg(feature = "embeddings")]
 pub fn shared_engine() -> Option<&'static EmbeddingEngine> {
     shared_engine_result().ok()

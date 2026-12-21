@@ -28,8 +28,8 @@ impl McpTool for CtxToolsTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["find", "call", "list", "refresh", "stats", "status", "check"],
-                    "description": "find|call|list|refresh | stats (trail miss classes + T1-T3) | status (effective search config) | check (probe cases, trial keys)"
+                    "enum": ["find", "call", "list", "refresh", "stats", "status", "check", "reindex"],
+                    "description": "find|call|list|refresh | stats (trail miss classes + T1-T3) | status (effective search config) | check (ranker probes) | reindex (tool embeddings)"
                 },
                     "query": { "type": "string", "description": "What you want to do (for find)" },
                     "tool": { "type": "string", "description": "`server::tool` handle (for call)" },

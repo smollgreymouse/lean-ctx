@@ -14,10 +14,12 @@
 
 use crate::core::bm25_index::BM25Index;
 use crate::core::content_chunk::{ContentChunk, ContentSource};
+use crate::core::embedding_quant::{self, QuantizedVector};
 
 use super::catalog::{Catalog, CatalogEntry};
 use super::config::SearchConfig;
 use super::search_keys::{name_parts, normalize, SearchKeys};
+use std::collections::HashMap;
 
 /// A ranked downstream tool.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +30,7 @@ pub struct ScoredTool {
     /// mode) — recorded in the trail so replay can attribute flips.
     pub name_bonus: f64,
     pub key_bonus: f64,
+    pub sem_bonus: f64,
     /// The key that earned [`Self::key_bonus`], if any.
     pub matched_key: Option<String>,
 }
@@ -39,16 +42,29 @@ impl ScoredTool {
             score,
             name_bonus: 0.0,
             key_bonus: 0.0,
+            sem_bonus: 0.0,
             matched_key: None,
         }
     }
 }
 
+/// Semantic scoring context handed into [`shortlist`] when the tool-embedding
+/// store is ready and fully covers the catalog (built by
+/// `tool_embeddings::sem_context`).
+pub struct SemBonus<'a> {
+    /// Handle → int8 vector (current text hash).
+    pub vectors: &'a HashMap<String, QuantizedVector>,
+    /// L2-normalized query embedding (same model as the store).
+    pub query: &'a [f32],
+    pub weight: f64,
+    pub min_cos: f64,
+}
+
 /// Rank the catalog against `query`, returning at most `top_n` tools.
 ///
-/// Deterministic for a fixed (catalog, config, keys): score descending, ties
-/// broken by the `server::tool` handle ascending. An empty query returns a
-/// stable prefix of the (already handle-sorted) catalog so `ctx_tools find`
+/// Deterministic for a fixed (catalog, config, keys, sem): score descending,
+/// ties broken by the `server::tool` handle ascending. An empty query returns
+/// a stable prefix of the (already handle-sorted) catalog so `ctx_tools find`
 /// always answers.
 pub fn shortlist(
     catalog: &Catalog,
@@ -56,6 +72,7 @@ pub fn shortlist(
     top_n: usize,
     search: &SearchConfig,
     keys: &SearchKeys,
+    sem: Option<&SemBonus<'_>>,
 ) -> Vec<ScoredTool> {
     if catalog.entries.is_empty() || top_n == 0 {
         return Vec::new();
@@ -146,7 +163,17 @@ pub fn shortlist(
             tool.key_bonus = bonus;
             tool.matched_key = Some(key);
         }
-        tool.score += tool.name_bonus + tool.key_bonus;
+        // Semantic bonus (PR-C): int8 dot against the normalized query ≈
+        // cosine; gated by the per-call min_cos floor.
+        if let Some(sem) = sem
+            && let Some(vector) = sem.vectors.get(&tool.entry.namespaced)
+        {
+            let cos = embedding_quant::dot_quant(sem.query, vector).max(0.0);
+            if cos >= sem.min_cos as f32 {
+                tool.sem_bonus = sem.weight * cos as f64;
+            }
+        }
+        tool.score += tool.name_bonus + tool.key_bonus + tool.sem_bonus;
     }
 
     // Exact-name pin: a tool whose bare name is a query term (the same rule
@@ -263,7 +290,7 @@ mod tests {
     #[test]
     fn ranks_relevant_tool_first() {
         let cat = sample();
-        let top = shortlist(&cat, "commit message to git", 3, &legacy_search(), &no_keys());
+        let top = shortlist(&cat, "commit message to git", 3, &legacy_search(), &no_keys(), None);
         assert!(!top.is_empty());
         assert_eq!(top[0].entry.namespaced, "git::commit");
         assert!(top.len() <= 3);
@@ -272,8 +299,8 @@ mod tests {
     #[test]
     fn is_deterministic_across_runs() {
         let cat = sample();
-        let a = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys());
-        let b = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys());
+        let a = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys(), None);
+        let b = shortlist(&cat, "read file from disk", 4, &legacy_search(), &no_keys(), None);
         let ha: Vec<&str> = a.iter().map(|s| s.entry.namespaced.as_str()).collect();
         let hb: Vec<&str> = b.iter().map(|s| s.entry.namespaced.as_str()).collect();
         assert_eq!(ha, hb);
@@ -283,7 +310,7 @@ mod tests {
     #[test]
     fn empty_query_returns_stable_prefix() {
         let cat = sample();
-        let top = shortlist(&cat, "   ", 2, &legacy_search(), &no_keys());
+        let top = shortlist(&cat, "   ", 2, &legacy_search(), &no_keys(), None);
         assert_eq!(top.len(), 2);
         // catalog is handle-sorted upstream; here the sample is already sorted.
         assert_eq!(top[0].entry.namespaced, "fs::read_file");
@@ -292,8 +319,8 @@ mod tests {
     #[test]
     fn empty_catalog_or_zero_n_is_empty() {
         let empty = Catalog::default();
-        assert!(shortlist(&empty, "anything", 5, &legacy_search(), &no_keys()).is_empty());
-        assert!(shortlist(&sample(), "anything", 0, &legacy_search(), &no_keys()).is_empty());
+        assert!(shortlist(&empty, "anything", 5, &legacy_search(), &no_keys(), None).is_empty());
+        assert!(shortlist(&sample(), "anything", 0, &legacy_search(), &no_keys(), None).is_empty());
     }
 
     #[test]
@@ -305,6 +332,7 @@ mod tests {
             2,
             &legacy_search(),
             &no_keys(),
+            None,
         );
         assert!(top.len() <= 2);
     }
@@ -313,12 +341,12 @@ mod tests {
     fn legacy_ignores_keys_and_bonuses() {
         let cat = sample();
         let keys = keys_for("git::log", &["commit message"]);
-        let legacy = shortlist(&cat, "commit message", 3, &legacy_search(), &keys);
+        let legacy = shortlist(&cat, "commit message", 3, &legacy_search(), &keys, None);
         // Legacy: git::commit wins on BM25, no key bonus applied anywhere.
         assert_eq!(legacy[0].entry.namespaced, "git::commit");
         assert!(legacy.iter().all(|tool| tool.key_bonus == 0.0));
 
-        let v2 = shortlist(&cat, "commit message", 3, &v2_search(), &keys);
+        let v2 = shortlist(&cat, "commit message", 3, &v2_search(), &keys, None);
         // v2: "commit" pins git::commit first (exact bare name beats any
         // bonus — the sum of new bonuses is capped below the +32 pin gap),
         // but the full continuous key match lifts git::log to second with
@@ -333,7 +361,7 @@ mod tests {
     fn name_part_bonus_scales_with_share() {
         let cat = sample();
         // "file" covers 1 of read_file's 2 parts → half the bonus.
-        let half = shortlist(&cat, "file", 5, &v2_search(), &no_keys());
+        let half = shortlist(&cat, "file", 5, &v2_search(), &no_keys(), None);
         let read_half = half
             .iter()
             .find(|tool| tool.entry.tool == "read_file")
@@ -341,7 +369,7 @@ mod tests {
         assert!((read_half.name_bonus - 3.0).abs() < 1e-9);
         // "read file" covers both parts → full bonus, ranking above
         // write_file which only shares "file".
-        let full = shortlist(&cat, "read file", 5, &v2_search(), &no_keys());
+        let full = shortlist(&cat, "read file", 5, &v2_search(), &no_keys(), None);
         let read_pos = full
             .iter()
             .position(|tool| tool.entry.tool == "read_file")
@@ -359,7 +387,7 @@ mod tests {
     fn exact_name_pin_beats_bonus_inflated_rivals() {
         let cat = sample();
         let keys = keys_for("web::fetch", &["commit"]);
-        let top = shortlist(&cat, "commit", 5, &v2_search(), &keys);
+        let top = shortlist(&cat, "commit", 5, &v2_search(), &keys, None);
         // git::commit is pinned by its exact bare name even though web::fetch
         // collects a full key bonus.
         assert_eq!(top[0].entry.namespaced, "git::commit");
@@ -371,9 +399,42 @@ mod tests {
         let mut search = v2_search();
         search.min_relative_score = 0.5;
         let keys = keys_for("web::fetch", &["commit"]);
-        let top = shortlist(&cat, "commit", 5, &search, &keys);
+        let top = shortlist(&cat, "commit", 5, &search, &keys, None);
         assert_eq!(top[0].entry.namespaced, "git::commit");
         // Low-scoring non-pinned entries fall below the 0.5× top-score cut.
         assert!(top.len() < 5);
+    }
+
+    #[test]
+    fn semantic_bonus_lifts_cosine_match() {
+        let cat = Catalog {
+            entries: vec![
+                entry("gitlab", "create_merge_request", "Create a merge request"),
+                entry("web", "merge_widgets", "Merge two widget files"),
+            ],
+            errors: vec![],
+        };
+        // Both tools match lexically ("merge"); only cosine decides the order.
+        let query = vec![1.0, 0.0, 0.0];
+        let mut vectors = HashMap::new();
+        vectors.insert(
+            "gitlab::create_merge_request".to_string(),
+            crate::core::embedding_quant::quantize(&query),
+        );
+        vectors.insert(
+            "web::merge_widgets".to_string(),
+            crate::core::embedding_quant::quantize(&[0.0, 1.0, 0.0]),
+        );
+        let sem = SemBonus {
+            vectors: &vectors,
+            query: &query,
+            weight: 8.0,
+            min_cos: 0.35,
+        };
+        let top = shortlist(&cat, "merge please", 2, &v2_search(), &no_keys(), Some(&sem));
+        assert_eq!(top[0].entry.namespaced, "gitlab::create_merge_request");
+        assert!((top[0].sem_bonus - 8.0).abs() < 0.01);
+        // Below the cos floor the bonus stays zero.
+        assert!(top[1].sem_bonus.abs() < 1e-9);
     }
 }

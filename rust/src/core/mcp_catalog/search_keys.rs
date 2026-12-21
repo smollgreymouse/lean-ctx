@@ -69,7 +69,7 @@ pub fn name_parts(tool: &str) -> Vec<String> {
 }
 
 /// Result of loading `[[gateway.search_keys]]` against the live catalog.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SearchKeys {
     by_handle: HashMap<String, Vec<NormalizedKey>>,
     /// Handles not present in the catalog (ignored for ranking).

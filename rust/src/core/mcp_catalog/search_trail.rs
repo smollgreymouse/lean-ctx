@@ -33,7 +33,7 @@ pub struct CallAttribution {
 /// Default rotation limit; the config value overrides it.
 pub const TRAIL_MAX_LINES: usize = 4000;
 
-fn trail_path() -> Option<std::path::PathBuf> {
+pub fn trail_path() -> Option<std::path::PathBuf> {
     crate::core::paths::state_dir()
         .ok()
         .map(|dir| dir.join("tool-search.jsonl"))

@@ -207,10 +207,16 @@ pub fn run_with_progress(
             let since = args.get("since").and_then(Value::as_str);
             Ok(mcp_catalog::search_stats::stats_report(since))
         }
+        "reindex" => {
+            let cat = rt.block_on(mcp_catalog::catalog::get(&gateway));
+            let keys =
+                mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
+            mcp_catalog::tool_embeddings::reindex(&cat.entries, &keys)
+        }
         "status" => status_text(&gateway, &rt),
         "check" => check_run(args, &gateway, &rt),
         other => Err(format!(
-            "invalid action '{other}' (use: find, call, list, refresh, stats, status, check)"
+            "invalid action '{other}' (use: find, call, list, refresh, stats, status, check, reindex)"
         )),
     }
 }
@@ -269,6 +275,10 @@ fn status_text(
     for orphan in keys.orphans.iter().take(5) {
         out.push_str(&format!("\n  orphan: {orphan}"));
     }
+    out.push_str(&format!(
+        "\nsemantic: {}",
+        mcp_catalog::tool_embeddings::state_line(search.semantic_enabled())
+    ));
     if let Some(path) = mcp_catalog::search_trail::trail_path() {
         let (lines, bytes) = std::fs::read_to_string(&path)
             .map(|content| (content.lines().count(), content.len()))
@@ -367,7 +377,7 @@ fn check_run(
     let run_one = |search: &mcp_catalog::SearchConfig,
                    query: &str|
      -> Vec<(String, f64)> {
-        mcp_catalog::router::shortlist(&cat, query, gateway.effective_top_n(), search, &keys)
+        mcp_catalog::router::shortlist(&cat, query, gateway.effective_top_n(), search, &keys, None)
             .into_iter()
             .map(|tool| (tool.entry.namespaced.clone(), tool.score))
             .collect()
