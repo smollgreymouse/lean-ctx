@@ -344,7 +344,7 @@ impl GatewayServer {
 }
 
 /// `[gateway]` configuration block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
     /// Master switch. `false` → fully no-op (default).
@@ -357,6 +357,12 @@ pub struct GatewayConfig {
     pub call_timeout_secs: u64,
     /// Downstream MCP servers to aggregate.
     pub servers: Vec<GatewayServer>,
+    /// Tool-search ranking and trail settings (`[gateway.search]`).
+    pub search: SearchConfig,
+    /// Curated tool-search keys (`[[gateway.search_keys]]`), trusted config
+    /// rendered by harr. Orphan handles are ignored for ranking and surfaced
+    /// in `stats`/`status`.
+    pub search_keys: Vec<SearchKeysEntry>,
 
     // --- output post-processing (deeper addon integration) ---
     /// L1 (#1093): run downstream tool output through lean-ctx's format-aware
@@ -385,12 +391,103 @@ impl Default for GatewayConfig {
             cache_ttl_secs: 300,
             call_timeout_secs: 30,
             servers: Vec::new(),
+            search: SearchConfig::default(),
+            search_keys: Vec::new(),
             compress_output: false,
             handle_spill: false,
             index_output: false,
             output_budget_tokens: 2000,
         }
     }
+}
+
+/// `[gateway.search]` — tool-search ranking and trail settings.
+///
+/// Defaults keep the unified.13 behaviour byte-identical (`legacy = true`):
+/// the new ranking layers are opt-in configuration that only ever adds
+/// bonuses on top of the unchanged BM25 + structural-boost skeleton (the
+/// chunk text itself is never modified — that would shift idf/length
+/// normalization for every tool and silently change legacy scores).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    /// `true` (default) → unified.13 ranking verbatim: BM25 + structural
+    /// boost, name/key/semantic bonuses skipped. `false` → additive bonuses.
+    pub legacy: bool,
+    /// Full continuous key-match bonus (`key(t,q)`).
+    pub key_phrase_bonus: f64,
+    /// Tool-name-part bonus factor: `name_part_bonus · name_share`, awarded
+    /// when at least half of the tool's name parts appear in the query.
+    pub name_part_bonus: f64,
+    /// Semantic layer: `"off"` (default) | `"on"`. Inert until the tool
+    /// embedding store exists (PR-C).
+    pub semantic: String,
+    /// Semantic bonus factor: `semantic_weight · max(cos, 0)`.
+    pub semantic_weight: f64,
+    /// Minimum cosine for a semantic candidate to count.
+    pub semantic_min_cos: f64,
+    /// Discard results scoring below `min_relative_score · top_score` after
+    /// sorting. `0.0` (default) disables the cut; pinned exact-name results
+    /// are never discarded.
+    pub min_relative_score: f64,
+    /// What of the `find` query text reaches the trail:
+    /// `"full"` | `"tokens"` | `"none"` (code default).
+    pub trail_query: String,
+    /// Trail rotation limit in lines (mirrors the events journal style).
+    pub trail_max_lines: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            legacy: true,
+            key_phrase_bonus: 16.0,
+            name_part_bonus: 6.0,
+            semantic: "off".to_string(),
+            semantic_weight: 8.0,
+            semantic_min_cos: 0.35,
+            min_relative_score: 0.0,
+            trail_query: "none".to_string(),
+            trail_max_lines: 4000,
+        }
+    }
+}
+
+impl SearchConfig {
+    /// Normalized `trail_query` mode: `"full"`, `"tokens"` or `"none"`.
+    pub fn trail_mode(&self) -> TrailQueryMode {
+        match self.trail_query.trim().to_ascii_lowercase().as_str() {
+            "full" => TrailQueryMode::Full,
+            "tokens" => TrailQueryMode::Tokens,
+            _ => TrailQueryMode::None,
+        }
+    }
+
+    /// Whether the semantic layer is requested (PR-C gates this further on
+    /// full vector coverage of the catalog).
+    pub fn semantic_enabled(&self) -> bool {
+        self.semantic.trim().eq_ignore_ascii_case("on")
+    }
+}
+
+/// Trail rendering of the `find` query text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailQueryMode {
+    /// Verbatim query text.
+    Full,
+    /// Normalized tokens only.
+    Tokens,
+    /// Nothing (metrics work, phrase mining doesn't).
+    None,
+}
+
+/// One `[[gateway.search_keys]]` entry: curated phrases for a handle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchKeysEntry {
+    /// `server::tool` handle from the catalog.
+    pub handle: String,
+    /// Phrases an agent might type; ≤ 8 per handle, ≤ 6 tokens each.
+    pub keys: Vec<String>,
 }
 
 impl GatewayConfig {
