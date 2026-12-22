@@ -362,27 +362,39 @@ pub fn sem_context(
     #[cfg(feature = "embeddings")]
     {
         let index = snapshot()?;
-        let model = crate::core::embeddings::resolved_model_id();
-        if index.model != model {
-            return None;
-        }
-        let texts = catalog_texts(catalog, keys);
-        let mut vectors = HashMap::new();
-        for entry in catalog {
-            let Some(hash) = texts.get(&entry.namespaced).map(|text| text_hash(text)) else {
-                continue;
-            };
-            let Some(vector) = index
-                .entries
-                .iter()
-                .find(|existing| existing.handle == entry.namespaced && existing.text_hash == hash)
-            else {
-                return None; // not fully covered
-            };
-            vectors.insert(entry.namespaced.clone(), vector.quant.clone());
-        }
-        Some(vectors)
+        sem_context_from_index(&index, catalog, keys)
     }
+}
+
+/// Same coverage check against an explicitly loaded store — used by the
+/// blocking `check` trial, which reads the persisted index directly instead
+/// of the process-shared snapshot (CLI processes never run the warm thread).
+#[cfg(feature = "embeddings")]
+pub fn sem_context_from_index(
+    index: &ToolEmbeddingIndex,
+    catalog: &[CatalogEntry],
+    keys: &SearchKeys,
+) -> Option<HashMap<String, QuantizedVector>> {
+    let model = crate::core::embeddings::resolved_model_id();
+    if index.model != model {
+        return None;
+    }
+    let texts = catalog_texts(catalog, keys);
+    let mut vectors = HashMap::new();
+    for entry in catalog {
+        let Some(hash) = texts.get(&entry.namespaced).map(|text| text_hash(text)) else {
+            continue;
+        };
+        let Some(vector) = index
+            .entries
+            .iter()
+            .find(|existing| existing.handle == entry.namespaced && existing.text_hash == hash)
+        else {
+            return None; // not fully covered
+        };
+        vectors.insert(entry.namespaced.clone(), vector.quant.clone());
+    }
+    Some(vectors)
 }
 
 #[cfg(test)]

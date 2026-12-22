@@ -9,9 +9,12 @@
 
 use std::sync::OnceLock;
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 
 use crate::core::config::Config;
+use crate::core::embedding_quant::QuantizedVector;
 use crate::core::mcp_catalog;
 
 const DISABLED_HINT: &str = "gateway is disabled. Enable it in ~/.lean-ctx/config.toml:\n\
@@ -212,7 +215,13 @@ pub fn run_with_progress(
             let keys = mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
             mcp_catalog::tool_embeddings::reindex(&cat.entries, &keys)
         }
-        "status" => status_text(&gateway, &rt),
+        "status" => status_text(
+            &gateway,
+            &rt,
+            args.get("handles")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
         "check" => check_run(args, &gateway, &rt),
         other => Err(format!(
             "invalid action '{other}' (use: find, call, list, refresh, stats, status, check, reindex)"
@@ -223,7 +232,11 @@ pub fn run_with_progress(
 /// `status`: effective search settings, profile, key validation and trail
 /// state — the post-`harr leanctx apply` control the ritual relies on
 /// (`config validate` cannot see the new section).
-fn status_text(gateway: &mcp_catalog::config::GatewayConfig, rt: &Rt) -> Result<String, String> {
+fn status_text(
+    gateway: &mcp_catalog::config::GatewayConfig,
+    rt: &Rt,
+    handles: bool,
+) -> Result<String, String> {
     let search = &gateway.search;
     let cat = rt.block_on(mcp_catalog::catalog::get(gateway));
     let keys = mcp_catalog::search_keys::SearchKeys::build(&gateway.search_keys, &cat);
@@ -289,6 +302,12 @@ fn status_text(gateway: &mcp_catalog::config::GatewayConfig, rt: &Rt) -> Result<
         ));
     } else {
         out.push_str("\ntrail: <state_dir unavailable>");
+    }
+    if handles {
+        out.push_str(&format!("\nhandles ({}):", cat.entries.len()));
+        for entry in &cat.entries {
+            out.push_str(&format!("\n  {}", entry.namespaced));
+        }
     }
     Ok(out)
 }
@@ -376,12 +395,88 @@ fn check_run(
         .get("compare")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let verbose = args
+        .get("verbose")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
-    let run_one = |search: &mcp_catalog::SearchConfig, query: &str| -> Vec<(String, f64)> {
-        mcp_catalog::router::shortlist(&cat, query, gateway.effective_top_n(), search, &keys, None)
-            .into_iter()
-            .map(|tool| (tool.entry.namespaced.clone(), tool.score))
-            .collect()
+    // Semantic trial: when the effective trial settings enable semantics,
+    // load the engine blocking and the persisted store (100% coverage of the
+    // live catalog required) — check is the calibration gate for semantic
+    // weights. The compare arm's legacy ranker ignores the layer regardless.
+    #[cfg(feature = "embeddings")]
+    let sem_state: Option<(
+        &'static crate::core::embeddings::EmbeddingEngine,
+        HashMap<String, QuantizedVector>,
+    )> = if search.semantic_enabled() {
+        let engine = crate::core::embeddings::shared_engine().ok_or_else(|| {
+            format!(
+                "check: semantic requested but the embedding engine is unavailable ({})",
+                crate::core::embeddings::shared_engine_failure()
+                    .unwrap_or_else(|| "unknown cause".to_string())
+            )
+        })?;
+        let index = mcp_catalog::tool_embeddings::ToolEmbeddingIndex::load().ok_or_else(|| {
+            "check: semantic requested but the tool-embedding store is missing — \
+             run ctx_tools {\"action\":\"reindex\"} first"
+                .to_string()
+        })?;
+        let vectors =
+            mcp_catalog::tool_embeddings::sem_context_from_index(&index, &cat.entries, &keys)
+                .ok_or_else(|| {
+                    "check: semantic requested but the tool-embedding store does not fully \
+                     cover the catalog — run ctx_tools {\"action\":\"reindex\"}"
+                        .to_string()
+                })?;
+        Some((engine, vectors))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "embeddings"))]
+    if search.semantic_enabled() {
+        return Err(
+            "check: semantic requested but this binary was built without the embeddings feature"
+                .to_string(),
+        );
+    }
+
+    let run_one = |search: &mcp_catalog::SearchConfig,
+                   query: &str|
+     -> Result<Vec<(String, f64)>, String> {
+        #[cfg(feature = "embeddings")]
+        let sem_owned: Option<(Vec<f32>, &HashMap<String, QuantizedVector>)> = match (
+            sem_state.as_ref(),
+            !search.legacy && search.semantic_enabled(),
+        ) {
+            (Some((engine, vectors)), true) => Some((
+                engine
+                    .embed_query(query)
+                    .map_err(|error| format!("{error}"))?,
+                vectors,
+            )),
+            _ => None,
+        };
+        #[cfg(not(feature = "embeddings"))]
+        let sem_owned: Option<(Vec<f32>, &HashMap<String, QuantizedVector>)> = None;
+        let sem = sem_owned
+            .as_ref()
+            .map(|(query_vec, vectors)| mcp_catalog::router::SemBonus {
+                vectors,
+                query: query_vec.as_slice(),
+                weight: search.semantic_weight,
+                min_cos: search.semantic_min_cos,
+            });
+        Ok(mcp_catalog::router::shortlist(
+            &cat,
+            query,
+            gateway.effective_top_n(),
+            search,
+            &keys,
+            sem.as_ref(),
+        )
+        .into_iter()
+        .map(|tool| (tool.entry.namespaced.clone(), tool.score))
+        .collect())
     };
 
     let mut out = format!(
@@ -396,7 +491,7 @@ fn check_run(
     let mut mrr_sum = 0.0;
     let mut legacy_better = 0usize;
     for (index, (query, expect)) in cases.iter().enumerate() {
-        let scored = run_one(&search, query);
+        let scored = run_one(&search, query)?;
         let position = scored
             .iter()
             .position(|(handle, _)| handle == expect)
@@ -421,6 +516,14 @@ fn check_run(
             position.map_or("-".to_string(), |p| p.to_string()),
             scored.len()
         ));
+        if verbose {
+            let top: Vec<&str> = scored
+                .iter()
+                .take(3)
+                .map(|(handle, _)| handle.as_str())
+                .collect();
+            out.push_str(&format!(" top=[{}]", top.join(", ")));
+        }
         if compare {
             let legacy = run_one(
                 &mcp_catalog::SearchConfig {
@@ -428,7 +531,7 @@ fn check_run(
                     ..search.clone()
                 },
                 query,
-            );
+            )?;
             let legacy_pos = legacy
                 .iter()
                 .position(|(handle, _)| handle == expect)

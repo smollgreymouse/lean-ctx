@@ -21,6 +21,13 @@ use super::config::SearchConfig;
 use super::search_keys::{SearchKeys, name_parts, normalize};
 use std::collections::HashMap;
 
+/// Lexical candidate depth for the v2 ranker (matches the trail's deep
+/// window). The shallow legacy over-fetch (2×top_n) hides tools that BM25
+/// ranks just below the visible top from the additive layers — live case:
+/// `gitlab::create_merge_request` sat at lexical position 12 of 30, so its
+/// key bonus could never lift it.
+const V2_LEXICAL_DEPTH: usize = 30;
+
 /// A ranked downstream tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScoredTool {
@@ -92,8 +99,16 @@ pub fn shortlist(
     let mut index = BM25Index::new();
     index.ingest_content_chunks(catalog.entries.iter().map(entry_to_chunk));
 
-    // Over-fetch so post-dedup we can still fill top_n.
-    let raw = index.search(q, top_n.saturating_mul(2).max(top_n));
+    // Over-fetch so post-dedup we can still fill top_n. Legacy keeps the
+    // unified.13 depth (2×top_n, collect top_n survivors) for byte parity;
+    // v2 widens the lexical candidate window to V2_LEXICAL_DEPTH so the
+    // name/key/semantic bonuses can lift tools BM25 ranks below the visible top.
+    let fetch_depth = if search.legacy {
+        top_n.saturating_mul(2).max(top_n)
+    } else {
+        V2_LEXICAL_DEPTH.max(top_n)
+    };
+    let raw = index.search(q, fetch_depth);
     let mut seen = std::collections::HashSet::new();
     let mut scored: Vec<ScoredTool> = Vec::new();
     for r in raw {
@@ -120,6 +135,23 @@ pub fn shortlist(
         });
         scored.truncate(top_n);
         return scored;
+    }
+
+    // Semantic candidates (PR-C design: "semantics may add a tool with zero
+    // lexical overlap" — the not-found class). With a ready store the vectors
+    // cover the whole catalog, so every unranked entry becomes a zero-lexical
+    // candidate for the bonus loop below; the `score > 0` filter keeps only
+    // those the semantic (or key/name) layers actually admitted.
+    if let Some(sem) = sem {
+        let ranked: std::collections::HashSet<String> = scored
+            .iter()
+            .map(|tool| tool.entry.namespaced.clone())
+            .collect();
+        for entry in &catalog.entries {
+            if !ranked.contains(&entry.namespaced) && sem.vectors.contains_key(&entry.namespaced) {
+                scored.push(ScoredTool::legacy(entry.clone(), 0.0));
+            }
+        }
     }
 
     // Additive layers (the chunk text above is untouched — see module docs).
@@ -179,6 +211,9 @@ pub fn shortlist(
     // Exact-name pin: a tool whose bare name is a query term (the same rule
     // the structural boost uses) always sorts first, whatever the bonuses did.
     let pinned = |tool: &ScoredTool| query_terms.contains(&tool.entry.tool.to_ascii_lowercase());
+
+    // Zero-lexical candidates the bonuses did not admit are dropped.
+    scored.retain(|tool| tool.score > 0.0 || pinned(tool));
 
     scored.sort_by(|a, b| {
         pinned(b)
@@ -464,5 +499,108 @@ mod tests {
         assert!((top[0].sem_bonus - 8.0).abs() < 0.01);
         // Below the cos floor the bonus stays zero.
         assert!(top[1].sem_bonus.abs() < 1e-9);
+    }
+
+    #[test]
+    fn v2_key_lifts_tool_below_lexical_window() {
+        // 10 blockers outrank the target lexically (target sits around rank
+        // 11, outside the legacy 2×top_n over-fetch of 6) — live case:
+        // gitlab::create_merge_request at lexical position 12.
+        let mut entries = Vec::new();
+        for index in 0..10 {
+            entries.push(entry(
+                "gitlab",
+                &format!("mr_bulk_{index}"),
+                "create merge request create merge request update merge request",
+            ));
+        }
+        entries.push(entry(
+            "gitlab",
+            "create_merge_request",
+            "Create a merge request in a project",
+        ));
+        let cat = Catalog {
+            entries,
+            errors: vec![],
+        };
+        // Built against THIS catalog: keys_for() targets the sample() catalog
+        // and would silently orphan the handle.
+        let key_entries = vec![config::SearchKeysEntry {
+            handle: "gitlab::create_merge_request".to_string(),
+            keys: vec!["create merge request".to_string()],
+        }];
+        let keys = search_keys::SearchKeys::build(&key_entries, &cat);
+
+        let legacy = shortlist(
+            &cat,
+            "create merge request for release",
+            3,
+            &legacy_search(),
+            &keys,
+            None,
+        );
+        assert!(
+            legacy
+                .iter()
+                .all(|tool| tool.entry.namespaced != "gitlab::create_merge_request"),
+            "precondition: target is outside the legacy shallow window"
+        );
+
+        let v2 = shortlist(
+            &cat,
+            "create merge request for release",
+            3,
+            &v2_search(),
+            &keys,
+            None,
+        );
+        assert_eq!(v2[0].entry.namespaced, "gitlab::create_merge_request");
+        assert!((v2[0].key_bonus - 16.0).abs() < 1e-9);
+        assert!(v2[0].name_bonus > 0.0);
+    }
+
+    #[test]
+    fn semantic_adds_tool_without_lexical_overlap() {
+        let cat = Catalog {
+            entries: vec![
+                entry("ops", "deploy_widget", "Deploy widgets to servers"),
+                entry("ops", "ping_service", "Ping the service"),
+            ],
+            errors: vec![],
+        };
+        // The query shares no token with either tool: BM25 yields nothing.
+        let query = vec![1.0, 0.0, 0.0];
+        let mut vectors = HashMap::new();
+        vectors.insert(
+            "ops::deploy_widget".to_string(),
+            crate::core::embedding_quant::quantize(&query),
+        );
+        vectors.insert(
+            "ops::ping_service".to_string(),
+            crate::core::embedding_quant::quantize(&[0.0, 1.0, 0.0]),
+        );
+        let sem = SemBonus {
+            vectors: &vectors,
+            query: &query,
+            weight: 8.0,
+            min_cos: 0.35,
+        };
+
+        // v2 admits the semantic candidate; the orthogonal tool is dropped.
+        let v2 = shortlist(&cat, "zzz qqq www", 3, &v2_search(), &no_keys(), Some(&sem));
+        assert_eq!(v2.len(), 1);
+        assert_eq!(v2[0].entry.namespaced, "ops::deploy_widget");
+        assert!((v2[0].sem_bonus - 8.0).abs() < 0.01);
+
+        // Legacy ignores semantics entirely (byte parity with unified.13).
+        let legacy = shortlist(
+            &cat,
+            "zzz qqq www",
+            3,
+            &legacy_search(),
+            &no_keys(),
+            Some(&sem),
+        );
+        assert!(legacy.is_empty());
     }
 }
