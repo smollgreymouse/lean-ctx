@@ -343,17 +343,14 @@ pub fn has_project_marker(dir: &Path) -> bool {
 /// exactly like directory symlinks and would otherwise bypass jail/TOCTOU
 /// checks on Windows (GL#442).
 pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Returns `true` if `dir` is the home directory or one of the macOS "magic"

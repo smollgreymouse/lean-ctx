@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """Run the measured, opt-in low-memory Cargo build/check profile."""
 
 from __future__ import annotations

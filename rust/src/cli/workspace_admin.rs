@@ -386,44 +386,6 @@ pub(crate) fn run(args: &[String]) -> i32 {
     }
 }
 
-#[cfg(test)]
-mod root_validation_tests {
-    use super::validate_root_response;
-    use std::fs;
-
-    #[test]
-    fn cli_verdict_uses_workspace_validator_without_store_side_effects() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().join("project");
-        fs::create_dir(&root).unwrap();
-        let canonical = crate::core::pathutil::canonicalize_raw(&root).unwrap();
-        let response = validate_root_response(canonical.to_str().unwrap()).unwrap();
-        assert_eq!(response["schema_version"], 1);
-        assert_eq!(response["operation"], "validate-root");
-        assert_eq!(response["status"], "valid");
-        assert_eq!(response["root"], canonical.to_string_lossy().as_ref());
-        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
-
-        let home =
-            crate::core::pathutil::canonicalize_raw(&dirs::home_dir().expect("home directory"))
-                .unwrap();
-        let unsuitable = validate_root_response(home.to_str().unwrap()).unwrap();
-        assert_eq!(unsuitable["status"], "unsuitable");
-        assert_eq!(unsuitable["reason"], "unavailable-or-unsafe");
-        #[cfg(unix)]
-        {
-            let filesystem_root = validate_root_response("/").unwrap();
-            assert_eq!(filesystem_root["status"], "unsuitable");
-        }
-        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn cli_internal_validation_error_has_no_normal_verdict() {
-        assert!(validate_root_response("/invalid\0root").is_err());
-    }
-}
-
 #[cfg(debug_assertions)]
 fn verify_dual_mcp_handler_isolation() -> Result<(), String> {
     use crate::engine::ContextEngine;
@@ -823,4 +785,42 @@ fn verify_dense_namespace_is_workspace_scoped() -> Result<(), String> {
         return Err("persisted EmbeddingIndex crossed Workspace identity/revision".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod root_validation_tests {
+    use super::validate_root_response;
+    use std::fs;
+
+    #[test]
+    fn cli_verdict_uses_workspace_validator_without_store_side_effects() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let canonical = crate::core::pathutil::canonicalize_raw(&root).unwrap();
+        let response = validate_root_response(canonical.to_str().unwrap()).unwrap();
+        assert_eq!(response["schema_version"], 1);
+        assert_eq!(response["operation"], "validate-root");
+        assert_eq!(response["status"], "valid");
+        assert_eq!(response["root"], canonical.to_string_lossy().as_ref());
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
+
+        let home =
+            crate::core::pathutil::canonicalize_raw(&dirs::home_dir().expect("home directory"))
+                .unwrap();
+        let unsuitable = validate_root_response(home.to_str().unwrap()).unwrap();
+        assert_eq!(unsuitable["status"], "unsuitable");
+        assert_eq!(unsuitable["reason"], "unavailable-or-unsafe");
+        #[cfg(unix)]
+        {
+            let filesystem_root = validate_root_response("/").unwrap();
+            assert_eq!(filesystem_root["status"], "unsuitable");
+        }
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cli_internal_validation_error_has_no_normal_verdict() {
+        assert!(validate_root_response("/invalid\0root").is_err());
+    }
 }

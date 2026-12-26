@@ -289,18 +289,21 @@ fn small_output_stays_verbatim() {
 // stay verbatim. Regression guard for the raised default floor (600 tokens).
 #[test]
 fn status_table_output_stays_verbatim() {
+    use std::fmt::Write as _;
+
     let cmd = "harr status";
-    let output: String = (0..20)
-        .map(|i| {
-            format!(
-                "  {:<12} {:<8} {:<10} record_{:02} with 42 item(s) in state ok\n",
-                ["GitLab", "Grafana", "Jira", "Kibana"][i % 4],
-                ["enabled", "disabled"][i % 2],
-                ["optional", "required"][i % 2],
-                i
-            )
-        })
-        .collect();
+    let mut output = String::new();
+    for i in 0..20 {
+        writeln!(
+            output,
+            "  {:<12} {:<8} {:<10} record_{:02} with 42 item(s) in state ok",
+            ["GitLab", "Grafana", "Jira", "Kibana"][i % 4],
+            ["enabled", "disabled"][i % 2],
+            ["optional", "required"][i % 2],
+            i
+        )
+        .expect("write status fixture");
+    }
     // The fixture must genuinely sit inside the old-floor(120)..new-floor(600)
     // band for this test to guard the raised default; whitespace-heavy table
     // rows cost more o200k tokens than their char count suggests.

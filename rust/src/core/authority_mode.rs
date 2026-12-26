@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Launcher-owned MCP authority mode (`LEAN_CTX_AUTHORITY_MODE`).
 //!
 //! A trusted launcher (Harr) fixes the mode before exec; the value is parsed

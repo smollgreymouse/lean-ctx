@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tool-search trail statistics (PR-B): chain reconstruction, miss classes
 //! and the T1/T2/T3 summaries — computed read-only from the trail, on demand
 //! (`ctx_tools {"action":"stats"}`) or by the mimir ritual.

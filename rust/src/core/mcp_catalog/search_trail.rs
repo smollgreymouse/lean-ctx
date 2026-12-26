@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Append-only tool-search trail (PR-B): `tool-search.jsonl` beside the
 //! events journal.
 //!
