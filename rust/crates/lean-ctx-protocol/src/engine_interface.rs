@@ -51,6 +51,14 @@ impl TryFrom<&str> for EngineInvocationIdV1 {
     }
 }
 
+impl std::str::FromStr for EngineInvocationIdV1 {
+    type Err = ValidationError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl<'de> Deserialize<'de> for EngineInvocationIdV1 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
