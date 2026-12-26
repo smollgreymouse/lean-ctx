@@ -24,7 +24,7 @@ pub struct CatalogEntry {
     /// Compact `param, required*` summary for ChoiceCards.
     pub params: String,
     /// Trusted-scope policy projected from the owning server's global config
-    /// ([`GatewayServer::workspace_required`]). This is a projection of the
+    /// ([`super::config::GatewayServer::workspace_required`]). This is a projection of the
     /// trusted server configuration, not an independent authority source.
     pub workspace_required: bool,
 }

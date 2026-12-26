@@ -60,18 +60,15 @@ pub(crate) fn target(base: PathBuf) -> Option<Target> {
 }
 
 fn is_plain_directory(metadata: &std::fs::Metadata) -> bool {
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return false;
-    }
+    let plain = metadata.is_dir() && !metadata.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+        plain && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
-    true
+    #[cfg(not(windows))]
+    plain
 }
 
 impl Target {

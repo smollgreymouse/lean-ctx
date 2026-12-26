@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Tool-embedding store and warm-up (PR-C): the semantic layer for
 //! `ctx_tools find`.
 //!

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Curated tool-search keys (PR-B of the tool-search plan).
 //!
 //! Keys are trusted gateway configuration (`[[gateway.search_keys]]`,
@@ -228,12 +229,12 @@ mod tests {
         );
         assert_eq!(
             keys.for_handle("gitlab::create_merge_request")
-                .map(|k| k.len()),
+                .map(<[_]>::len),
             Some(2)
         );
         assert_eq!(
             keys.for_handle("grafana::search_dashboards")
-                .map(|k| k.len()),
+                .map(<[_]>::len),
             None
         );
     }
@@ -250,7 +251,7 @@ mod tests {
         );
         assert_eq!(
             keys.for_handle("grafana::search_dashboards")
-                .map(|k| k.len()),
+                .map(<[_]>::len),
             Some(MAX_KEYS_PER_HANDLE)
         );
     }

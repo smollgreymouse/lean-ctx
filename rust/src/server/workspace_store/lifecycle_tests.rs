@@ -433,8 +433,12 @@ fn legacy_store_grants_each_registered_root_independent_authority() {
     // shared repository identity neither suppresses nor spreads it.
     assert_eq!(resolved.additional[0].state, WorkspaceRootState::Active);
     assert_eq!(
-        resolved.active_additional(),
-        vec![linked.canonicalize().unwrap().as_path()]
+        resolved
+            .active_additional()
+            .iter()
+            .map(|path| path.canonicalize().unwrap())
+            .collect::<Vec<_>>(),
+        vec![linked.canonicalize().unwrap()]
     );
 }
 
@@ -487,7 +491,7 @@ fn legacy_two_additional_sibling_worktrees_are_both_active() {
     let mut active = resolved
         .active_additional()
         .iter()
-        .map(|path| path.to_string_lossy().into_owned())
+        .map(|path| path.canonicalize().unwrap().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     active.sort();
     assert_eq!(active, additional);
