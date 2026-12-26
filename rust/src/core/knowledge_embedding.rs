@@ -202,56 +202,114 @@ pub fn semantic_recall<'a>(
     };
 
     let semantic_hits = index.semantic_search(&query_embedding, top_k * 2);
+    rank_hybrid_recall(knowledge, query, &semantic_hits, top_k)
+}
 
-    let mut results: Vec<ScoredFact<'a>> = Vec::new();
+#[cfg(feature = "embeddings")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HybridMatch {
+    Related,
+    SymptomAlias,
+    SymptomTitle,
+    Key,
+}
 
-    for (entry, sim) in &semantic_hits {
-        if let Some(fact) = knowledge
-            .facts
-            .iter()
-            .find(|f| f.category == entry.category && f.key == entry.key && f.is_current())
-        {
-            let confidence_score = fact.quality_score();
-            let recency_score = recency_decay(fact);
-            // Observation tier (#802): honour synthesized entity-summaries in the
-            // semantic path too, not just lexical recall_for_output. Balanced nudge.
-            let score = apply_observation_tier(
-                ALPHA_SEMANTIC * sim
+#[cfg(feature = "embeddings")]
+fn phrase_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+#[cfg(feature = "embeddings")]
+fn hybrid_match(fact: &KnowledgeFact, query: &str, phrase: &[String]) -> HybridMatch {
+    if fact.key.to_lowercase() == query {
+        return HybridMatch::Key;
+    }
+
+    if fact.category != "diagnostics" || phrase.len() < 2 {
+        return HybridMatch::Related;
+    }
+
+    // Diagnostics put the symptom and its aliases before the investigation steps.
+    // An unqualified symptom title takes precedence over the same phrase in an alias.
+    for (line_number, line) in fact.value.lines().take(2).enumerate() {
+        let words = phrase_words(line);
+        if line_number == 0 && words.starts_with(phrase) {
+            return HybridMatch::SymptomTitle;
+        }
+        if words.windows(phrase.len()).any(|window| window == phrase) {
+            return HybridMatch::SymptomAlias;
+        }
+    }
+    HybridMatch::Related
+}
+
+#[cfg(feature = "embeddings")]
+fn rank_hybrid_recall<'a>(
+    knowledge: &'a ProjectKnowledge,
+    query: &str,
+    semantic_hits: &[(&FactEmbedding, f32)],
+    top_k: usize,
+) -> Vec<ScoredFact<'a>> {
+    use std::collections::HashMap;
+
+    let mut similarities: HashMap<(&str, &str), f32> = semantic_hits
+        .iter()
+        .map(|(entry, sim)| ((entry.category.as_str(), entry.key.as_str()), *sim))
+        .collect();
+    // recall() admits partial term matches. Include those candidates without
+    // claiming they are exact matches or assigning them invented similarity.
+    for fact in knowledge.recall(query) {
+        similarities
+            .entry((fact.category.as_str(), fact.key.as_str()))
+            .or_insert(0.0);
+    }
+
+    let query = query.trim().to_lowercase();
+    let phrase = phrase_words(&query);
+    let mut results = Vec::new();
+    for fact in knowledge.facts.iter().filter(|fact| fact.is_current()) {
+        let priority = hybrid_match(fact, &query, &phrase);
+        let similarity = similarities.get(&(fact.category.as_str(), fact.key.as_str()));
+        if similarity.is_none() && priority == HybridMatch::Related {
+            continue;
+        }
+
+        let semantic_score = similarity.copied().unwrap_or(0.0);
+        let confidence_score = fact.quality_score();
+        let recency_score = recency_decay(fact);
+        let score = if priority == HybridMatch::Related {
+            apply_observation_tier(
+                ALPHA_SEMANTIC * semantic_score
                     + BETA_CONFIDENCE * confidence_score
                     + GAMMA_RECENCY * recency_score,
                 fact,
-            );
-
-            results.push(ScoredFact {
+            )
+        } else {
+            1.0
+        };
+        results.push((
+            priority,
+            ScoredFact {
                 fact,
                 score,
-                semantic_score: *sim,
+                semantic_score,
                 confidence_score,
                 recency_score,
-            });
-        }
+            },
+        ));
     }
 
-    let exact_matches = knowledge.recall(query);
-    for fact in exact_matches {
-        let already_included = results
-            .iter()
-            .any(|r| r.fact.category == fact.category && r.fact.key == fact.key);
-        if !already_included {
-            results.push(ScoredFact {
-                fact,
-                score: 1.0,
-                semantic_score: 1.0,
-                confidence_score: fact.quality_score(),
-                recency_score: recency_decay(fact),
-            });
-        }
-    }
-
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+    results.sort_by(|(priority_a, a), (priority_b, b)| {
+        priority_b
+            .cmp(priority_a)
+            .then_with(|| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| {
                 b.confidence_score
                     .partial_cmp(&a.confidence_score)
@@ -267,7 +325,7 @@ pub fn semantic_recall<'a>(
             .then_with(|| a.fact.value.cmp(&b.fact.value))
     });
     results.truncate(top_k);
-    results
+    results.into_iter().map(|(_, fact)| fact).collect()
 }
 
 #[cfg(feature = "embeddings")]
@@ -669,6 +727,58 @@ mod tests {
             fidelity: None,
             revision_count: 0,
         }
+    }
+
+    #[cfg(feature = "embeddings")]
+    #[test]
+    fn hybrid_recall_prioritizes_diagnostic_phrases_and_exact_keys() {
+        let mut knowledge = ProjectKnowledge::new("/project");
+        let mut perf = fact_with("diagnostics", "why-no-perf-impressions", "session");
+        perf.value = "Биды есть, показов нет. Перф DSP.\nВ перфе биды есть, показов нет.".into();
+        let mut media = fact_with("diagnostics", "why-no-media-impressions", "session");
+        media.value =
+            "В медиа биды есть, показов нет.\nВ mDSP есть ставка, нет показа или списания.".into();
+        let mut incidental = fact_with("code_health", "mdsp_3rdparty/curl/file.c", "session");
+        incidental.value = "Complexity of an mDSP dependency.".into();
+        knowledge.facts.extend([perf, media, incidental]);
+        knowledge.rebuild_index();
+
+        let mut index = KnowledgeEmbeddingIndex::new("test");
+        index.upsert("diagnostics", "why-no-media-impressions", &[0.9, 0.2]);
+        let hits = [(&index.entries[0], 0.9)];
+
+        for (query, expected, similarity) in [
+            ("биды есть, показов нет", "why-no-perf-impressions", 0.0),
+            (
+                "В перфе биды есть, показов нет",
+                "why-no-perf-impressions",
+                0.0,
+            ),
+            (
+                "В медиа биды есть, показов нет",
+                "why-no-media-impressions",
+                0.9,
+            ),
+            (
+                "В MDSP есть ставка — нет показа или списания",
+                "why-no-media-impressions",
+                0.9,
+            ),
+            ("why-no-perf-impressions", "why-no-perf-impressions", 0.0),
+        ] {
+            let results = rank_hybrid_recall(&knowledge, query, &hits, 3);
+            assert_eq!(results[0].fact.key, expected, "{query}");
+            assert_eq!(results[0].score, 1.0, "{query}");
+            assert_eq!(results[0].semantic_score, similarity, "{query}");
+        }
+
+        let results = rank_hybrid_recall(&knowledge, "mDSP ставка", &hits, 3);
+        let incidental = results
+            .iter()
+            .find(|hit| hit.fact.key == "mdsp_3rdparty/curl/file.c")
+            .expect("partial lexical match stays retrievable");
+        assert!(incidental.score < 1.0);
+        assert_eq!(incidental.semantic_score, 0.0);
     }
 
     #[test]
