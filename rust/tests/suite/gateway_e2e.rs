@@ -25,7 +25,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::json;
 use serial_test::serial;
 
-use lean_ctx::core::mcp_catalog::{ResolvedTransport, client, pool};
+use lean_ctx::core::mcp_catalog::{
+    GatewayConfig, GatewayServer, ResolvedTransport, catalog, client, pool,
+};
 
 /// Minimal downstream MCP server exposing two tools: `echo` and `add`.
 struct EchoServer;
@@ -380,4 +382,57 @@ async fn gateway_pool_evicts_a_dead_session_and_reopens_on_next_call() {
     assert_eq!(pool::len(), 1, "exactly one fresh session after reopen");
 
     pool::clear();
+}
+
+/// Catalog builds connect to every enabled server concurrently: a cold catalog
+/// must not pay the sum of all server spawns/handshakes. The fixture's optional
+/// barrier holds each server's `initialize` until both peers have spawned, so a
+/// sequential build fails the barrier while a concurrent build succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial(gateway_stdio_pool)]
+async fn gateway_catalog_build_fetches_servers_concurrently() {
+    if !node_available() {
+        eprintln!("skipping gateway catalog concurrency E2E: `node` is not available on PATH");
+        return;
+    }
+
+    pool::clear();
+    let barrier = tempfile::tempdir().expect("temporary barrier directory");
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mcp_stdio_echo.mjs"
+    );
+    let server = |name: &str| GatewayServer {
+        name: name.to_string(),
+        command: "node".into(),
+        args: vec![fixture.to_string()],
+        env: BTreeMap::from([
+            (
+                "MCP_STDIO_BARRIER_DIR".into(),
+                barrier.path().to_string_lossy().into_owned(),
+            ),
+            ("MCP_STDIO_BARRIER_NAME".into(), name.to_string()),
+            ("MCP_STDIO_BARRIER_COUNT".into(), "2".into()),
+            ("MCP_STDIO_BARRIER_TIMEOUT_MS".into(), "8000".into()),
+        ]),
+        ..Default::default()
+    };
+    let cfg = GatewayConfig {
+        enabled: true,
+        call_timeout_secs: 20,
+        servers: vec![server("alpha"), server("beta")],
+        ..Default::default()
+    };
+
+    let built = catalog::build(&cfg).await;
+    pool::clear();
+
+    assert!(
+        built.errors.is_empty(),
+        "concurrent catalog build must reach the two-server barrier: {:?}",
+        built.errors
+    );
+    assert_eq!(built.server_names(), vec!["alpha", "beta"]);
+    assert!(built.find("alpha::echo").is_some());
+    assert!(built.find("beta::echo").is_some());
 }
