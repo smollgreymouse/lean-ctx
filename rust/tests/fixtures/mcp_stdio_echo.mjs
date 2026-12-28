@@ -7,9 +7,37 @@
 //   tools/list  -> advertises `echo` and `boom`
 //   tools/call  -> `echo` returns `echo:<text>`; `boom` exits without replying
 //                  (simulates a child dying mid-call, for the pool self-heal test)
+// Optional barrier (MCP_STDIO_BARRIER_DIR/NAME/COUNT): before answering
+// `initialize`, register this process in the directory and wait until COUNT
+// peers have registered. Used by the parallel catalog test: a sequential build
+// never reaches COUNT and fails at the barrier, while concurrent fetches pass.
 // No dependencies, no network; only Node.js is required.
 
+import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+
+const barrierDir = process.env.MCP_STDIO_BARRIER_DIR || '';
+const barrierName = process.env.MCP_STDIO_BARRIER_NAME || '';
+const barrierCount = Number(process.env.MCP_STDIO_BARRIER_COUNT || '0');
+const barrierTimeoutMs = Number(process.env.MCP_STDIO_BARRIER_TIMEOUT_MS || '8000');
+let barrierSatisfied = false;
+
+async function awaitBarrier() {
+  if (!barrierDir || !barrierName || !barrierCount) return true;
+  if (barrierSatisfied) return true;
+  mkdirSync(barrierDir, { recursive: true });
+  writeFileSync(join(barrierDir, barrierName), '');
+  const deadline = Date.now() + barrierTimeoutMs;
+  while (Date.now() < deadline) {
+    if (readdirSync(barrierDir).length >= barrierCount) {
+      barrierSatisfied = true;
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+}
 
 const rl = createInterface({ input: process.stdin });
 
@@ -17,7 +45,7 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
-rl.on('line', (line) => {
+rl.on('line', async (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
 
@@ -31,6 +59,14 @@ rl.on('line', (line) => {
   const { id, method, params } = req;
 
   if (method === 'initialize') {
+    if (!(await awaitBarrier())) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: 'barrier timeout: peer server never connected' },
+      });
+      return;
+    }
     send({
       jsonrpc: '2.0',
       id,

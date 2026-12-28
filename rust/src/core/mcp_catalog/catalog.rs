@@ -8,6 +8,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use futures::future::join_all;
 use serde_json::{Map, Value};
 
 use super::client;
@@ -104,32 +105,41 @@ pub async fn get(cfg: &GatewayConfig) -> Catalog {
 /// Build the catalog from scratch (no cache). Connects to each enabled server.
 pub async fn build(cfg: &GatewayConfig) -> Catalog {
     let timeout = Duration::from_secs(cfg.call_timeout_secs.max(1));
+    // Fetch every server concurrently: cold-start spawns, handshakes and slow
+    // downstream probes overlap instead of summing into one long catalog build.
+    // `join_all` keeps the configured order, and the stable sort below still
+    // normalizes the final catalog regardless of completion order.
+    let fetched = join_all(cfg.active_servers().map(|server| async move {
+        let name = server.name.clone();
+        let workspace_required = server.workspace_required;
+        let outcome = match server.resolve() {
+            Ok(resolved) => client::fetch_tools(&resolved, timeout)
+                .await
+                .map_err(|error| format!("{name}: {error}")),
+            Err(error) => Err(error),
+        };
+        (name, workspace_required, outcome)
+    }))
+    .await;
+
     let mut entries: Vec<CatalogEntry> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-
-    for server in cfg.active_servers() {
-        let resolved = match server.resolve() {
-            Ok(r) => r,
-            Err(e) => {
-                errors.push(e);
-                continue;
-            }
-        };
-        match client::fetch_tools(&resolved, timeout).await {
+    for (server_name, workspace_required, outcome) in fetched {
+        match outcome {
             Ok(tools) => {
                 for t in tools {
                     let tool = t.name.to_string();
                     entries.push(CatalogEntry {
-                        namespaced: format!("{}::{}", server.name, tool),
-                        server: server.name.clone(),
+                        namespaced: format!("{server_name}::{tool}"),
+                        server: server_name.clone(),
                         description: t.description.as_deref().unwrap_or("").trim().to_string(),
                         params: summarize_schema(t.input_schema.as_ref()),
                         tool,
-                        workspace_required: server.workspace_required,
+                        workspace_required,
                     });
                 }
             }
-            Err(e) => errors.push(format!("{}: {e}", server.name)),
+            Err(e) => errors.push(e),
         }
     }
 
